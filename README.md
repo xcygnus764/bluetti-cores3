@@ -20,9 +20,10 @@ AC / DC 出力をタッチで切り替える M5Stack CoreS3 用のプログラ�
 - 本体：M5Stack CoreS3（標準版）
 - ポータブル電源：BLUETTI AORA300（Elite 300）、AORA10
 - PC：Windows 11
+- Wi-Fi / Siri：iPhone のテザリング経由で、ショートカット（Siri）からの AC / DC 操作と状態の読み上げ
+- 書き込みソフト（`BLUETTI-CoreS3-installer.exe`）での書き込み
 
 同じ世代（暗号化 V2 プロトコル）の他の機種でも動く可能性がありますが、未確認です。
-Wi-Fi / Siri 機能は試作です。
 
 ## ファイル構成
 
