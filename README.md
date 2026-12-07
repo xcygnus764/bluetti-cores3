@@ -1,4 +1,8 @@
-# BLUETTI コントローラー（M5Stack CoreS3 版）
+# BLUETTI コントローラー（M5Stack CoreS3 版・Wi-Fi / Siri 対応）
+
+> この版は Wi-Fi 経由の操作（iPhone の Siri ショートカット、スマホのブラウザ）を追加した試作版です。
+> Wi-Fi は初期状態ではオフです。設定と使い方は PDF の13章（要点は `WIFI.md`）を見てください。
+> Wi-Fi なしの前の版は、GitHub のページ左上の「main」を **v1.0** に切り替えて「Code → Download ZIP」でダウンロードできます。
 
 BLUETTI のポータブル電源に Bluetooth で直接つなぎ、残量・入出力・電力量を表示して、
 AC / DC 出力をタッチで切り替えるファームウェアです。最大4台まで登録して同時に接続できます。

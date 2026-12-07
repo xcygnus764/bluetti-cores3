@@ -23,6 +23,9 @@
 #include <M5Unified.h>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
 #include <math.h>
 #include <esp_task_wdt.h>
 #include <esp_system.h>
@@ -73,7 +76,7 @@ struct Lock {
 static volatile bool needRender = true;
 static void requestRender() { needRender = true; }
 static volatile bool listOpen = false;  // station list screen is shown
-enum ListPage : uint8_t { PAGE_REG, PAGE_NEAR };
+enum ListPage : uint8_t { PAGE_REG, PAGE_NEAR, PAGE_WIFI };
 static volatile ListPage listPage = PAGE_REG;  // registered No.1-4 / nearby stations
 
 struct Status {
@@ -155,6 +158,39 @@ static void resetStandby(int i) {  // standard values for the station now in slo
   sbDC[i] = SB_DC_DEFAULT;
   capWh[i] = capDefaultFor(slots[i].name);
   saveStandby(i);
+}
+
+// ---- Wi-Fi (remote control from an iPhone shortcut / a phone browser) ----
+// Off until a network is set. Setup: list > WIFI > SETUP starts the access
+// point BLUETTI-SETUP; the phone joins it and opens http://192.168.4.1
+static const char *SETUP_SSID = "BLUETTI-SETUP", *SETUP_PASS = "bluetti1234";
+static const char *MDNS_NAME = "bluetti";  // http://bluetti.local
+static String wifiSsid, wifiPass;
+static bool wifiOn = false;     // user switch (saved)
+static bool wifiSetup = false;  // setup access point running (not saved)
+
+static void loadWifi() {
+  Preferences p;
+  p.begin("wifi", true);
+  wifiSsid = p.getString("ssid", "");
+  wifiPass = p.getString("pass", "");
+  wifiOn = p.getBool("on", false);
+  p.end();
+}
+static void saveWifi() {
+  Preferences p;
+  p.begin("wifi", false);
+  p.putString("ssid", wifiSsid);
+  p.putString("pass", wifiPass);
+  p.putBool("on", wifiOn);
+  p.end();
+}
+static bool wifiConnected() { return WiFi.status() == WL_CONNECTED; }
+static const char *wifiStateText() {
+  if (wifiSetup) return "SETUP MODE";
+  if (!wifiSsid.length()) return "NOT SET";
+  if (!wifiOn) return "OFF";
+  return wifiConnected() ? "CONNECTED" : "CONNECTING...";
 }
 
 static void saveSlots() {
@@ -1121,6 +1157,8 @@ static const uint32_t HEAD_HOLD_MS = 2000;
 // Station list: registered No.1-4 on the left, nearby (scrolls) on the right
 static const Rect R_DONE = {246, 4, 68, 28};
 static const Rect R_ADD = {164, 4, 76, 28};  // registered page: go to nearby
+static const Rect R_WIFI = {98, 4, 60, 28};  // registered page: Wi-Fi page
+static const Rect R_WIFI_SETUP = {6, 190, 150, 44}, R_WIFI_ONOFF = {164, 190, 150, 44};
 // registered page: 4 full-width rows
 static const int REG_X = 6, REG_W = 308, REG_TOP = 40, REG_ROW = 50;
 static const int CAP_X = 164, CAP_W = 44, SET_X = 212, SET_W = 44, DEL_X = 260, DEL_W = 50;  // buttons in a row
@@ -1511,6 +1549,7 @@ static void drawListFlash() {  // feedback ("ADDED AS No.2" etc.) over the title
 // Registered No.1-4: tap = show on the main screen, SET = standby watts, DEL = delete
 static void renderRegistered() {
   drawListHeader("REGISTERED", nullptr);
+  drawHeaderButton(R_WIFI, "WIFI", wifiOn && wifiConnected() ? C_GREEN : C_OFF, wifiOn && wifiConnected() ? C_BG : C_TEXT);
   drawHeaderButton(R_ADD, "+ ADD", registeredCount() < MAX_SLOTS ? C_BLUE : C_OFF, C_TEXT);
   drawHeaderButton(R_DONE, "DONE", registeredCount() ? C_GREEN : C_OFF, registeredCount() ? C_BG : C_SUB);
   drawListFlash();
@@ -1603,9 +1642,46 @@ static void renderNearby() {
   }
 }
 
+// Wi-Fi page: state, address, setup access point, on/off
+static void renderWifi() {
+  drawListHeader("WI-FI", nullptr);
+  drawHeaderButton(R_DONE, "BACK", C_OFF, C_TEXT);
+  drawListFlash();
+  canvas.fillRoundRect(6, 40, 308, 142, 8, C_CARD);
+  struct Row { const char *k; String v; };
+  String ip = wifiConnected() ? WiFi.localIP().toString() : String("-");
+  Row rows[4] = {{"STATUS", wifiStateText()},
+                 {"NETWORK", wifiSsid.length() ? wifiSsid : String("-")},
+                 {"ADDRESS", ip},
+                 {"NAME", wifiConnected() ? String("bluetti.local") : String("-")}};
+  int n = 4;
+  if (wifiSetup) {  // show how to join the setup access point instead
+    rows[1] = {"JOIN", SETUP_SSID};
+    rows[2] = {"PASSWORD", SETUP_PASS};
+    rows[3] = {"OPEN", "http://" + WiFi.softAPIP().toString()};
+  }
+  for (int i = 0; i < n; i++) {
+    int y = 58 + i * 32;
+    canvas.setFont(&fLbl.font);
+    canvas.setTextColor(C_SUB);
+    canvas.setTextDatum(textdatum_t::middle_left);
+    canvas.drawString(rows[i].k, 16, y);
+    canvas.setFont(&fHdr.font);
+    canvas.setTextColor(i == 0 && wifiConnected() && !wifiSetup ? C_GREEN : C_TEXT);
+    canvas.drawString(rows[i].v, 110, y);
+  }
+  canvas.setFont(&fHdr.font);
+  drawHeaderButton(R_WIFI_SETUP, wifiSetup ? "STOP SETUP" : "SETUP", wifiSetup ? C_AMBER : C_OFF,
+                   wifiSetup ? C_BG : C_TEXT);
+  bool canOn = wifiSsid.length() > 0;
+  drawHeaderButton(R_WIFI_ONOFF, wifiOn ? "WIFI ON" : "WIFI OFF", wifiOn ? C_GREEN : C_OFF,
+                   wifiOn ? C_BG : (canOn ? C_TEXT : C_SUB));
+}
+
 static void renderList() {
   Lock l;
-  if (listPage == PAGE_NEAR) renderNearby();
+  if (listPage == PAGE_WIFI) renderWifi();
+  else if (listPage == PAGE_NEAR) renderNearby();
   else renderRegistered();
 }
 
@@ -1845,6 +1921,227 @@ static void toggle(bool ac) {
   requestRender();
 }
 
+// ---- remote control over Wi-Fi ----
+// For iPhone Shortcuts ("Hey Siri, AC on" -> Get contents of URL -> Speak text)
+// and a small page for a phone browser. Answers are plain Japanese sentences
+// so a shortcut can speak them as they are.
+//   /api/ac?on=1|0            AC on / off
+//   /api/dc?on=1              DC on
+//   /api/dc?on=0&confirm=1    DC off (refused without confirm=1)
+//   /api/say                  one sentence about the station (for Siri)
+//   /api/status               JSON
+//   any of them: &st=1..4 = registration number (default: the one on screen)
+static WebServer web(80);
+static bool webStarted = false, mdnsStarted = false;
+static uint32_t wifiApplyAt = 0;  // apply new settings a moment after answering the form
+static wl_status_t lastWifiStatus = WL_IDLE_STATUS;
+
+static int webSlot() {  // ?st=N, else the station on screen
+  if (web.hasArg("st")) {
+    int n = web.arg("st").toInt();
+    if (n >= 1 && n <= MAX_SLOTS && slots[n - 1].valid()) return n - 1;
+    return -2;  // asked for one that isn't registered
+  }
+  return activeSlot;
+}
+
+static String stationName(int i) { return String(i + 1) + "番 " + deviceLabel(slots[i]); }
+
+static void webText(int code, const String &t) { web.send(code, "text/plain; charset=utf-8", t); }
+
+// switch AC or DC of slot i to target; returns the sentence to speak
+static String setOutput(int i, bool ac, int target, bool confirmed) {
+  Lock l;
+  if (i == -2) return "その番号の機器は登録されていません";
+  if (i < 0) return "機器が登録されていません";
+  Link &L = links[i];
+  const char *what = ac ? "AC" : "DC";
+  if (L.st != Link::Live) return stationName(i) + " に接続していません";
+  int &on = ac ? L.status.acOn : L.status.dcOn;
+  volatile bool &busy = ac ? L.busyAC : L.busyDC;
+  if (busy) return String("前の") + what + " の操作を送信中です";
+  if (on < 0) return String(what) + " の状態を読み取り中です。少し待ってからもう一度どうぞ";
+  if (on == target) return String(what) + " はすでに" + (target ? "オン" : "オフ") + "です";
+  if (!ac && !target && !confirmed) return "DC をオフにするには確認が必要です";
+  if (ac) sndAC();
+  else sndDC();
+  int was = on;
+  on = target;
+  busy = true;
+  send(Cmd::Toggle, i, ac ? REG_AC : REG_DC, target, was);
+  static char f[24];
+  snprintf(f, sizeof f, "REMOTE: %s %s", what, target ? "ON" : "OFF");
+  showFlash(f);
+  Serial.printf("[wifi] No.%d %s -> %s\n", i + 1, what, target ? "ON" : "OFF");
+  requestRender();
+  return stationName(i) + " の " + what + " を" + (target ? "オン" : "オフ") + "にしました";
+}
+
+static String sayStatus(int i) {
+  Lock l;
+  if (i == -2) return "その番号の機器は登録されていません";
+  if (i < 0) return "機器が登録されていません";
+  Link &L = links[i];
+  if (L.st != Link::Live || !L.status.valid) return stationName(i) + " に接続していません";
+  const Status &st = L.status;
+  String t = stationName(i) + "、残量 " + String(st.soc) + " パーセント。";
+  if (capWh[i] > 0 && L.energy.remValid) t += "残り約 " + String((int)(L.energy.remWh + 0.5f)) + " ワットアワー。";
+  t += "AC は" + String(st.acOn == 1 ? "オン" : "オフ");
+  if (st.acOn == 1) t += "、出力 " + String(st.acOut) + " ワット";
+  t += "。DC は" + String(st.dcOn == 1 ? "オン" : "オフ");
+  if (st.dcOn == 1) t += "、出力 " + String(st.dcOut) + " ワット";
+  t += "。";
+  int in = max(0, st.acIn) + max(0, st.dcIn);
+  if (in > 0) t += "入力 " + String(in) + " ワットで充電中です。";
+  return t;
+}
+
+static String statusJson(int i) {
+  Lock l;
+  if (i < 0) return "{\"ok\":false}";
+  Link &L = links[i];
+  const Status &st = L.status;
+  char b[400];
+  snprintf(b, sizeof b,
+           "{\"ok\":true,\"st\":%d,\"model\":\"%s\",\"connected\":%s,\"soc\":%d,\"ac\":%d,\"dc\":%d,"
+           "\"acIn\":%d,\"acOut\":%d,\"dcIn\":%d,\"dcOut\":%d,\"capWh\":%lu,\"remainWh\":%.0f,\"calcPct\":%.1f}",
+           i + 1, deviceLabel(slots[i]).c_str(), L.st == Link::Live ? "true" : "false", st.soc, st.acOn, st.dcOn,
+           st.acIn, st.acOut, st.dcIn, st.dcOut, (unsigned long)capWh[i],
+           L.energy.remValid ? L.energy.remWh : -1.0f,
+           (L.energy.remValid && capWh[i]) ? L.energy.remWh * 100.0f / capWh[i] : -1.0f);
+  return b;
+}
+
+static void handleSwitch(bool ac) {
+  if (!web.hasArg("on")) {
+    webText(400, "on=1 か on=0 を付けてください");
+    return;
+  }
+  int target = web.arg("on").toInt() ? 1 : 0;
+  String r = setOutput(webSlot(), ac, target, web.arg("confirm") == "1");
+  webText(200, r);
+}
+
+static const char *PAGE_HEAD =
+    "<!DOCTYPE html><html lang=ja><head><meta charset=utf-8>"
+    "<meta name=viewport content='width=device-width,initial-scale=1'><title>BLUETTI</title>"
+    "<style>body{font-family:sans-serif;background:#11161d;color:#e8edf3;margin:16px}"
+    "a.b,button{display:block;width:100%;padding:16px;margin:8px 0;border:0;border-radius:10px;"
+    "background:#2f6fd6;color:#fff;font-size:18px;text-align:center;text-decoration:none}"
+    "a.off{background:#5d6b7c}input{width:100%;padding:12px;font-size:16px;margin:4px 0 12px;box-sizing:border-box}"
+    "p{line-height:1.6}</style></head><body>";
+
+static void handleRoot() {
+  if (wifiSetup) {  // setup access point: go straight to the form
+    web.sendHeader("Location", "/wifi", true);
+    web.send(302, "text/plain", "");
+    return;
+  }
+  int i = activeSlot;
+  String h = PAGE_HEAD;
+  h += "<h2>BLUETTI</h2><p>" + sayStatus(i) + "</p>";
+  if (i >= 0) {
+    String q = "&st=" + String(i + 1);
+    h += "<a class=b href='/api/ac?on=1" + q + "'>AC オン</a>";
+    h += "<a class='b off' href='/api/ac?on=0" + q + "'>AC オフ</a>";
+    h += "<a class=b href='/api/dc?on=1" + q + "'>DC オン</a>";
+    h += "<a class='b off' href='/api/dc?on=0&confirm=1" + q +
+         "' onclick=\"return confirm('DC をオフにしますか？')\">DC オフ</a>";
+  }
+  h += "<p><a href='/'>更新</a> ・ <a href='/wifi'>Wi-Fi 設定</a></p></body></html>";
+  web.send(200, "text/html; charset=utf-8", h);
+}
+
+static void handleWifiForm() {
+  String h = PAGE_HEAD;
+  h += "<h2>Wi-Fi 設定</h2><p>CoreS3 をつなぐネットワーク（iPhone のテザリングなど）を入力してください。</p>"
+       "<form method=post action=/wifi>ネットワーク名（SSID）<input name=ssid value='" +
+       wifiSsid + "'>パスワード<input name=pass type=password placeholder='変えない場合は空欄'>"
+       "<button type=submit>保存して接続</button></form></body></html>";
+  web.send(200, "text/html; charset=utf-8", h);
+}
+
+static void handleWifiSave() {
+  String ss = web.arg("ssid");
+  ss.trim();
+  if (!ss.length()) {
+    webText(400, "ネットワーク名が空です");
+    return;
+  }
+  if (ss != wifiSsid || web.arg("pass").length()) wifiPass = web.arg("pass");
+  wifiSsid = ss;
+  wifiOn = true;
+  saveWifi();
+  String h = PAGE_HEAD;
+  h += "<h2>保存しました</h2><p>" + wifiSsid +
+       " に接続します。CoreS3 の WI-FI 画面で CONNECTED と表示されたら、スマホを元のネットワークに戻して "
+       "http://bluetti.local を開いてください。</p></body></html>";
+  web.send(200, "text/html; charset=utf-8", h);
+  Serial.printf("[wifi] network set: %s\n", wifiSsid.c_str());
+  wifiApplyAt = millis() + 1500;  // leave setup mode after the page has been sent
+}
+
+static void webBegin() {
+  if (webStarted) return;
+  web.on("/", handleRoot);
+  web.on("/wifi", HTTP_GET, handleWifiForm);
+  web.on("/wifi", HTTP_POST, handleWifiSave);
+  web.on("/api/ac", [] { handleSwitch(true); });
+  web.on("/api/dc", [] { handleSwitch(false); });
+  web.on("/api/say", [] { webText(200, sayStatus(webSlot())); });
+  web.on("/api/status", [] { web.send(200, "application/json", statusJson(webSlot())); });
+  web.onNotFound([] { webText(404, "not found"); });
+  web.begin();
+  webStarted = true;
+}
+
+// bring the radio into the state the settings ask for
+static void wifiApply() {
+  WiFi.setHostname(MDNS_NAME);
+  if (wifiSetup) {
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.softAP(SETUP_SSID, SETUP_PASS);
+    Serial.printf("[wifi] setup access point %s up\n", SETUP_SSID);
+  } else if (wifiOn && wifiSsid.length()) {
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);
+  } else {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    Serial.println("[wifi] off");
+    return;
+  }
+  if (wifiOn && wifiSsid.length()) {
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+    Serial.printf("[wifi] connecting to %s\n", wifiSsid.c_str());
+  }
+  webBegin();
+}
+
+static void wifiLoop() {
+  if (wifiApplyAt && due(wifiApplyAt)) {  // the form was saved: leave setup, join the network
+    wifiApplyAt = 0;
+    wifiSetup = false;
+    wifiApply();
+    requestRender();
+  }
+  if (!webStarted) return;
+  web.handleClient();
+  wl_status_t ws = WiFi.status();
+  if (ws != lastWifiStatus) {
+    lastWifiStatus = ws;
+    if (ws == WL_CONNECTED) {
+      Serial.printf("[wifi] connected, http://%s/  (http://%s.local/)\n", WiFi.localIP().toString().c_str(), MDNS_NAME);
+      if (!mdnsStarted && MDNS.begin(MDNS_NAME)) {
+        MDNS.addService("http", "tcp", 80);
+        mdnsStarted = true;
+      }
+    }
+    requestRender();
+  }
+}
+
 static void cancelDcHold(bool hint) {
   if (!dcHolding) return;
   dcHolding = false;
@@ -1911,8 +2208,34 @@ static void showPage(ListPage pg) {
   requestRender();
 }
 
+static void wifiApply();
+
 static void listTap(int x, int y) {
   Lock l;
+  if (listPage == PAGE_WIFI) {
+    if (R_DONE.hit(x, y)) {  // BACK
+      sndTap();
+      showPage(PAGE_REG);
+    } else if (R_WIFI_SETUP.hit(x, y)) {
+      sndTap();
+      wifiSetup = !wifiSetup;
+      wifiApply();
+      requestRender();
+    } else if (R_WIFI_ONOFF.hit(x, y)) {
+      if (!wifiSsid.length()) {
+        sndError();
+        flash = "SET A NETWORK WITH SETUP";
+        flashUntil = millis() + 3000;
+      } else {
+        sndTap();
+        wifiOn = !wifiOn;
+        saveWifi();
+        wifiApply();
+      }
+      requestRender();
+    }
+    return;
+  }
   if (listPage == PAGE_NEAR) {
     if (R_DONE.hit(x, y)) {  // BACK
       sndTap();
@@ -1951,6 +2274,11 @@ static void listTap(int x, int y) {
       send(Cmd::CloseList);
     }
     requestRender();
+    return;
+  }
+  if (R_WIFI.hit(x, y)) {
+    sndTap();
+    showPage(PAGE_WIFI);
     return;
   }
   if (R_ADD.hit(x, y)) {
@@ -2009,7 +2337,7 @@ static void touchKeepAwake() {  // re-run the library's own touch setup
   if (t) t->init();
 }
 
-static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-07l (register dump: D key or hold the % area 3 s)";
+static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-07m (register dump: D key or hold the % area 3 s)";
 
 static void startDump() {
   if (activeSlot < 0 || !activeLive()) {
@@ -2253,6 +2581,9 @@ void setup() {
   scan->setInterval(100);
   scan->setWindow(99);
   xTaskCreatePinnedToCore(bleTask, "ble", 16 * 1024, nullptr, 1, nullptr, 0);
+
+  loadWifi();  // Wi-Fi remote: only if a network has been set and switched on
+  if (wifiOn && wifiSsid.length()) wifiApply();
 }
 
 // Serial debug: 'F' forgets all registered stations and reboots, 'T' shows sample data.
@@ -2311,6 +2642,7 @@ void loop() {
   M5.update();
   handleSerial();
   handleInput();
+  wifiLoop();
   if (readBoardBattery()) requestRender();
   if (errorSoundPending) {  // a switch the station didn't accept
     errorSoundPending = false;
