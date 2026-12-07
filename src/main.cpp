@@ -1,0 +1,2330 @@
+// BLUETTI power station controller for the M5Stack CoreS3.
+// Connects over BLE, runs the V2 encryption handshake and polls charge, AC/DC
+// input/output power and the AC/DC output switches over Modbus-over-BLE.
+//
+// Controls (all on the touch screen):
+//   Tap AC ........................ AC output on/off
+//   Tap DC ........................ DC on; turning DC OFF needs a 5 s hold
+//   Tap the top-left "[n] MODEL" .. show the next registered station (No.1 -> 4)
+//
+// Every registered station (up to 4) stays connected at the same time and is
+// read in the background, so switching the display is instant.
+//   Hold the top-left 2 s ......... station list: register (max 4) / delete
+//   Power button, short press ..... screen on/off
+// Sounds: short "pi" on every tap, a rising chime for AC, a lower falling one
+// for DC, a low "boo" when something fails. SOUND_VOLUME = 0 silences it.
+//
+// Two tasks: the Bluetooth side (scan, connect, handshake, poll) runs on core 0
+// next to the NimBLE host; loop() on core 1 is the UI (touch, drawing).
+//
+// Protocol and BLE logic ported from nicpottier/bluetti-esp32-controller
+// (MIT License, Copyright (c) 2026 Nic Pottier).
+
+#include <M5Unified.h>
+#include <NimBLEDevice.h>
+#include <Preferences.h>
+#include <math.h>
+#include <esp_task_wdt.h>
+#include <esp_system.h>
+#include <vector>
+
+#include "bluetti_crypto.h"
+#include "fonts.h"
+
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+
+// ---- BLE / protocol ----
+static const NimBLEUUID SVC_UUID((uint16_t)0xFF00);
+static const NimBLEUUID NOTIFY_UUID((uint16_t)0xFF01);
+static const NimBLEUUID WRITE_UUID((uint16_t)0xFF02);
+
+static const uint32_t POLL_INTERVAL_MS = 5000;      // normal read interval
+static const uint32_t FAST_POLL_MS = 1000;          // right after an AC/DC switch...
+static const uint32_t FAST_POLL_WINDOW_MS = 10000;  // ...for this long
+static const uint32_t FIRST_REREAD_MS = 500;        // first re-read after a switch
+static const uint32_t RESPONSE_TIMEOUT_MS = 3000;
+static const uint32_t CHALLENGE_WAIT_MS = 4000;  // no challenge by then => unencrypted device
+static const uint32_t HANDSHAKE_TIMEOUT_MS = 20000;
+static const uint32_t SESSION_SETTLE_MS = 1500;
+static const int MAX_FAILED_POLLS = 3;
+
+static const uint16_t REG_AC = 2011, REG_DC = 2012;
+
+
+// ---- notifications (BLE host task -> Bluetooth task), one queue per link ----
+struct Chunk {
+  uint16_t len;
+  uint8_t data[512];
+};
+static QueueHandle_t cmdQueue;  // UI -> Bluetooth task commands (see struct Cmd)
+
+// ---- shared state (guarded by dataLock) ----
+static SemaphoreHandle_t dataLock;
+struct Lock {
+  bool held = true;
+  Lock() { xSemaphoreTakeRecursive(dataLock, portMAX_DELAY); }
+  ~Lock() { release(); }
+  void release() {
+    if (held) xSemaphoreGiveRecursive(dataLock);
+    held = false;
+  }
+};
+
+static volatile bool needRender = true;
+static void requestRender() { needRender = true; }
+static volatile bool listOpen = false;  // station list screen is shown
+enum ListPage : uint8_t { PAGE_REG, PAGE_NEAR };
+static volatile ListPage listPage = PAGE_REG;  // registered No.1-4 / nearby stations
+
+struct Status {
+  bool valid = false;
+  String model;
+  int soc = -1;
+  int acIn = -1, dcIn = -1, acOut = -1, dcOut = -1;
+  int acOn = -1, dcOn = -1;  // 1 on, 0 off, -1 unknown
+};
+static const char *flash = nullptr;              // short error shown in the header
+static volatile bool errorSoundPending = false;  // set by the Bluetooth task, played by the UI
+static uint32_t flashUntil = 0;
+
+struct Device {
+  String addr;
+  uint8_t type = BLE_ADDR_PUBLIC;
+  String name;
+  int rssi = 0;
+  uint32_t seen = 0;  // millis() of the last advert (scan results only)
+  bool valid() const { return addr.length() > 0; }
+};
+static std::vector<Device> found;  // everything seen while scanning (no limit)
+static Preferences prefs;
+
+// ---- registered stations: slots No.1-No.4 (index 0-3), kept in flash ----
+static const int MAX_SLOTS = 4;
+static Device slots[MAX_SLOTS];
+static int activeSlot = -1;  // index of the station shown on the main screen, -1 = none
+
+// ---- standby power per registered station (counted in the energy totals) ----
+// The station's own consumption never shows in its output watts. Counted:
+// AC standby while AC is on, DC standby while DC is on. Set per station from
+// the station list (W button). The rated capacity (CAP button) feeds the
+// remaining-energy meter.
+static const uint8_t SB_AC_DEFAULT = 10, SB_DC_DEFAULT = 5, SB_MAX = 99;
+static uint8_t sbAC[4] = {SB_AC_DEFAULT, SB_AC_DEFAULT, SB_AC_DEFAULT, SB_AC_DEFAULT};
+static uint8_t sbDC[4] = {SB_DC_DEFAULT, SB_DC_DEFAULT, SB_DC_DEFAULT, SB_DC_DEFAULT};
+
+static const uint32_t CAP_MAX = 99999;  // 5 digits, Wh
+static uint32_t capWh[4] = {0, 0, 0, 0};  // rated capacity, 0 = not set
+
+static String modelOf(const String &name);
+static uint32_t capDefaultFor(const String &name) {  // known models
+  if (!name.length()) return 0;
+  String m = modelOf(name);
+  if (m == "AORA300") return 3014;  // 3014.4 Wh
+  if (m == "AORA10") return 128;
+  return 0;
+}
+
+static void saveStandby(int i) {
+  Preferences p;
+  p.begin("standby", false);
+  char k[4] = {'a', (char)('0' + i), 0};
+  p.putUChar(k, sbAC[i]);
+  k[0] = 'd';
+  p.putUChar(k, sbDC[i]);
+  k[0] = 'c';
+  p.putUInt(k, capWh[i]);
+  p.end();
+}
+
+static void loadStandby() {
+  Preferences p;
+  p.begin("standby", true);
+  for (int i = 0; i < 4; i++) {
+    char k[4] = {'a', (char)('0' + i), 0};
+    sbAC[i] = p.getUChar(k, SB_AC_DEFAULT);
+    k[0] = 'd';
+    sbDC[i] = p.getUChar(k, SB_DC_DEFAULT);
+    k[0] = 'c';
+    capWh[i] = p.getUInt(k, UINT32_MAX);  // missing = use the model's value (set below)
+  }
+  p.end();
+}
+
+static void resetStandby(int i) {  // standard values for the station now in slot i
+  sbAC[i] = SB_AC_DEFAULT;
+  sbDC[i] = SB_DC_DEFAULT;
+  capWh[i] = capDefaultFor(slots[i].name);
+  saveStandby(i);
+}
+
+static void saveSlots() {
+  prefs.begin("bluetti", false);
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    String k = String(i);
+    prefs.putString(("a" + k).c_str(), slots[i].addr);
+    prefs.putUChar(("t" + k).c_str(), slots[i].type);
+    prefs.putString(("n" + k).c_str(), slots[i].name);
+  }
+  prefs.putUChar("act", (uint8_t)(activeSlot + 1));
+  prefs.end();
+}
+
+static void loadSlots() {
+  prefs.begin("bluetti", false);
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    String k = String(i);
+    slots[i].addr = prefs.getString(("a" + k).c_str(), "");
+    slots[i].type = prefs.getUChar(("t" + k).c_str(), BLE_ADDR_PUBLIC);
+    slots[i].name = prefs.getString(("n" + k).c_str(), "");
+  }
+  activeSlot = (int)prefs.getUChar("act", 0) - 1;
+  prefs.end();
+  if (activeSlot < 0 || activeSlot >= MAX_SLOTS || !slots[activeSlot].valid()) {
+    activeSlot = -1;
+    for (int i = 0; i < MAX_SLOTS && activeSlot < 0; i++)
+      if (slots[i].valid()) activeSlot = i;
+  }
+}
+
+static int slotOf(const String &addr) {
+  for (int i = 0; i < MAX_SLOTS; i++)
+    if (slots[i].valid() && slots[i].addr == addr) return i;
+  return -1;
+}
+
+static int registeredCount() {
+  int n = 0;
+  for (int i = 0; i < MAX_SLOTS; i++) n += slots[i].valid();
+  return n;
+}
+
+// Next registered slot after `from`, in ascending order, wrapping 4 -> 1.
+static int nextSlot(int from) {
+  for (int k = 1; k <= MAX_SLOTS; k++) {
+    int i = (from + k + MAX_SLOTS) % MAX_SLOTS;
+    if (slots[i].valid()) return i;
+  }
+  return -1;
+}
+
+// Register into the lowest free number. Returns the slot, -1 if all 4 are used.
+static int registerDevice(const Device &d) {
+  int existing = slotOf(d.addr);
+  if (existing >= 0) return existing;
+  for (int i = 0; i < MAX_SLOTS; i++)
+    if (!slots[i].valid()) {
+      slots[i] = d;
+      slots[i].seen = 0;
+      if (activeSlot < 0) activeSlot = i;
+      saveSlots();
+      resetStandby(i);  // a new station starts from the standard values
+      return i;
+    }
+  return -1;
+}
+
+static void deleteSlot(int i) {
+  slots[i] = Device();
+  resetStandby(i);
+  if (activeSlot == i) activeSlot = nextSlot(i);
+  saveSlots();
+}
+
+static void forgetAllSlots() {
+  Lock l;
+  for (int i = 0; i < MAX_SLOTS; i++) slots[i] = Device();
+  activeSlot = -1;
+  saveSlots();
+}
+
+// "EL3001234567890123" -> "ELITE 300", "AORA300..." -> "AORA300".
+static String modelOf(const String &name) {
+  String m = name;
+  if (m.length() > 13) {
+    bool digits = true;
+    for (size_t i = m.length() - 13; i < m.length(); i++) digits = digits && isdigit(m[i]);
+    if (digits) m = m.substring(0, m.length() - 13);
+  }
+  m.trim();
+  m.toUpperCase();
+  if (m.startsWith("EL") && m.length() > 2 && isdigit(m[2])) m = "ELITE " + m.substring(2);
+  return m;
+}
+
+static String deviceLabel(const Device &d) {
+  if (d.name.length()) return modelOf(d.name);
+  return "BLUETTI " + d.addr.substring(12);
+}
+
+static void showFlash(const char *msg) {
+  Lock l;
+  flash = msg;
+  flashUntil = millis() + 4000;
+  requestRender();
+}
+
+static bool due(uint32_t t) { return (int32_t)(millis() - t) >= 0; }
+
+// ---- one BLE connection per registered station (all kept connected) ----
+// Energy counted on the CoreS3 from the watts it reads (AC + DC together).
+// Runs for every connected station, shown or not.
+static const uint32_t ENERGY_MAX_GAP_MS = 30000;   // longer gaps (disconnected) are not counted
+static const uint32_t ENERGY_SAVE_MS = 5 * 60000;  // write the totals to flash this often
+struct Energy {
+  float inWh = 0, outWh = 0;  // total since the station last reached 100 %
+  int lastSoc = -1;           // to spot the step up to 100 %
+  float hrIn[60], hrOut[60];  // last hour, one bucket per minute
+  uint32_t hrMin[60];         // which minute each bucket holds
+  uint32_t lastAt = 0;        // previous reading
+  int lastIn = -1, lastOut = -1;
+  bool dirty = false, saveNow = false;
+  // remaining-energy meter: set to the rated capacity at 100 %, then follows
+  // input - output. Before the first 100 % it starts from the station's %.
+  float remWh = 0;
+  bool remValid = false, remEst = false;  // remEst: started from the % (not from a full charge)
+  bool remCheck = false;  // compare with the station's % (after a reboot or a long disconnect)
+  Energy() {
+    for (int i = 0; i < 60; i++) {
+      hrIn[i] = hrOut[i] = 0;
+      hrMin[i] = UINT32_MAX;
+    }
+  }
+  void sample(int win, int wout, uint32_t now) {
+    if (lastAt && now - lastAt > ENERGY_MAX_GAP_MS) remCheck = true;  // missed some time
+    if (lastAt && lastIn >= 0 && now - lastAt <= ENERGY_MAX_GAP_MS) {
+      float h = (now - lastAt) / 3600000.0f;
+      float ei = (lastIn + win) * 0.5f * h, eo = (lastOut + wout) * 0.5f * h;  // trapezoid
+      inWh += ei;
+      remWh += ei - eo;
+      outWh += eo;
+      dirty = true;
+      uint32_t m = now / 60000;
+      int k = m % 60;
+      if (hrMin[k] != m) {
+        hrMin[k] = m;
+        hrIn[k] = hrOut[k] = 0;
+      }
+      hrIn[k] += ei;
+      hrOut[k] += eo;
+    }
+    lastAt = now;
+    lastIn = win;
+    lastOut = wout;
+  }
+  float hour(const float *b, uint32_t now) const {
+    uint32_t m = now / 60000;
+    float sum = 0;
+    for (int k = 0; k < 60; k++)
+      if (hrMin[k] != UINT32_MAX && m - hrMin[k] < 60) sum += b[k];
+    return sum;
+  }
+  float hourIn(uint32_t now) const { return hour(hrIn, now); }
+  float hourOut(uint32_t now) const { return hour(hrOut, now); }
+};
+
+struct Link {
+  enum St : uint8_t { Off, Handshake, Live };
+  Device dev;  // the registered station this link serves (copy of its slot)
+  volatile St st = Off;
+  uint32_t stSince = 0;
+  NimBLEClient *client = nullptr;
+  NimBLERemoteCharacteristic *writeChr = nullptr;
+  QueueHandle_t rx = nullptr;
+  BluettiCrypto crypto;
+  bool encrypted = false, challengeSeen = false, sessionHasData = false;
+  Bytes plainBuf;
+  uint32_t nextPoll = 0, fastUntil = 0, retryAt = 0;
+  int failedPolls = 0;
+  Status status;
+  const char *conn = "SEARCHING";
+  volatile bool busyAC = false, busyDC = false;  // a switch write is in flight
+  Energy energy;
+};
+static Link links[MAX_SLOTS];  // links[i] serves slots[i]
+
+// Totals survive a restart. Stored with the station's address so a new
+// registration in the same number starts from zero.
+static void saveEnergy(int i) {
+  float in, out, rem;
+  int soc, remFlags;
+  String addr;
+  {
+    Lock l;
+    Energy &E = links[i].energy;
+    in = E.inWh;
+    out = E.outWh;
+    soc = E.lastSoc;
+    rem = E.remWh;
+    remFlags = (E.remValid ? 1 : 0) | (E.remEst ? 2 : 0);
+    addr = links[i].dev.addr;
+    E.dirty = E.saveNow = false;
+  }
+  Preferences p;
+  p.begin("energy", false);
+  String k = String(i);
+  p.putString(("a" + k).c_str(), addr);
+  p.putFloat(("i" + k).c_str(), in);
+  p.putFloat(("o" + k).c_str(), out);
+  p.putInt(("s" + k).c_str(), soc);
+  p.putFloat(("r" + k).c_str(), rem);
+  p.putInt(("f" + k).c_str(), remFlags);
+  p.end();
+}
+
+static void loadEnergy(int i) {
+  Preferences p;
+  p.begin("energy", true);
+  String k = String(i);
+  bool same = links[i].dev.addr.length() && p.getString(("a" + k).c_str(), "") == links[i].dev.addr;
+  float in = same ? p.getFloat(("i" + k).c_str(), 0) : 0;
+  float out = same ? p.getFloat(("o" + k).c_str(), 0) : 0;
+  int soc = same ? p.getInt(("s" + k).c_str(), -1) : -1;
+  float rem = same ? p.getFloat(("r" + k).c_str(), 0) : 0;
+  int remFlags = same ? p.getInt(("f" + k).c_str(), 0) : 0;
+  p.end();
+  Lock l;
+  links[i].energy = Energy();
+  links[i].energy.inWh = in;
+  links[i].energy.outWh = out;
+  links[i].energy.lastSoc = soc;
+  links[i].energy.remWh = rem;
+  links[i].energy.remValid = remFlags & 1;
+  links[i].energy.remEst = remFlags & 2;
+  links[i].energy.remCheck = true;
+}
+
+// The station shown on the main screen (UI side).
+static Status noStatus;
+static Link *A() { return activeSlot >= 0 ? &links[activeSlot] : nullptr; }
+static Status &S() { return activeSlot >= 0 ? links[activeSlot].status : noStatus; }
+static const char *connText() { return activeSlot >= 0 ? links[activeSlot].conn : "NO STATION"; }
+static bool activeLive() { return activeSlot >= 0 && links[activeSlot].st == Link::Live; }
+
+static void setConn(Link &L, const char *msg) {
+  Lock l;
+  L.conn = msg;
+  requestRender();
+}
+
+static void setSt(Link &L, Link::St s) {
+  L.st = s;
+  L.stSince = millis();
+  requestRender();
+}
+
+static uint32_t pollInterval(const Link &L) { return due(L.fastUntil) ? POLL_INTERVAL_MS : FAST_POLL_MS; }
+
+static void bleWrite(Link &L, const Bytes &b) {
+  bool withResponse = L.writeChr->canWrite();
+  if (!L.writeChr->writeValue(b.data(), b.size(), withResponse))
+    Serial.printf("[ble %s] write of %u bytes failed\n", L.dev.addr.c_str(), b.size());
+}
+
+static void dropLink(Link &L) {
+  if (L.client && L.client->isConnected()) {
+    L.client->disconnect();
+    for (int i = 0; i < 100 && L.client->isConnected(); i++) delay(20);
+  }
+  Lock l;
+  L.st = Link::Off;
+  L.busyAC = L.busyDC = false;
+  L.retryAt = millis() + 1000;
+  requestRender();
+}
+
+// ---- Modbus ----
+static uint16_t crc16(const uint8_t *p, size_t n) {
+  uint16_t crc = 0xFFFF;
+  for (size_t i = 0; i < n; i++) {
+    crc ^= p[i];
+    for (int j = 0; j < 8; j++) crc = (crc & 1) ? (crc >> 1) ^ 0xA001 : crc >> 1;
+  }
+  return crc;
+}
+
+static Bytes withCrc(Bytes r) {
+  uint16_t c = crc16(r.data(), r.size());
+  r.push_back(c & 0xFF);
+  r.push_back(c >> 8);
+  return r;
+}
+
+// Collect one Modbus response, decrypting (and answering the handshake) as needed.
+static bool pumpRx(Link &L, Bytes &frame) {
+  Chunk c;
+  while (xQueueReceive(L.rx, &c, 0) == pdTRUE) {
+    if (!L.encrypted && !L.challengeSeen && c.len >= 2 && c.data[0] == '*' && c.data[1] == '*') {
+      L.challengeSeen = true;
+      L.encrypted = true;
+    }
+    if (L.encrypted) {
+      Bytes out;
+      switch (L.crypto.feed(c.data, c.len, out)) {
+        case BluettiCrypto::Result::Reply:
+          bleWrite(L, out);
+          break;
+        case BluettiCrypto::Result::Ready:
+          Serial.printf("[ble %s] encrypted session ready\n", L.dev.addr.c_str());
+          setSt(L, Link::Live);
+          setConn(L, "CONNECTED");
+          L.nextPoll = millis() + SESSION_SETTLE_MS;
+          break;
+        case BluettiCrypto::Result::Data:
+          frame = std::move(out);
+          return true;
+        case BluettiCrypto::Result::Error:
+          Serial.printf("[ble %s] handshake/decrypt error, disconnecting\n", L.dev.addr.c_str());
+          L.client->disconnect();
+          break;
+        default:
+          break;
+      }
+    } else {
+      L.plainBuf.insert(L.plainBuf.end(), c.data, c.data + c.len);
+      if (L.plainBuf.size() >= 5) {
+        size_t need = (L.plainBuf[1] & 0x80) ? 5 : L.plainBuf[1] == 0x06 ? 8 : 5 + L.plainBuf[2];
+        if (L.plainBuf.size() >= need) {
+          frame.assign(L.plainBuf.begin(), L.plainBuf.begin() + need);
+          L.plainBuf.erase(L.plainBuf.begin(), L.plainBuf.begin() + need);
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// Heartbeat of the BLE task. The UI loop restarts the board if it stops
+// (a hang overnight must not leave a frozen screen).
+static volatile uint32_t bleBeat = 0;
+static const uint32_t BLE_HANG_MS = 120000;
+
+static uint32_t respTimeoutMs = RESPONSE_TIMEOUT_MS;  // shorter while dumping
+static bool quietModbus = false;  // no per-register error lines while dumping
+
+static bool transact(Link &L, const Bytes &req, Bytes &frame) {
+  uint16_t addr = (req[2] << 8) | req[3];
+  if (!L.client || !L.client->isConnected()) return false;  // dead link: no write attempts
+  Bytes stale;
+  while (pumpRx(L, stale)) {}
+  L.plainBuf.clear();
+  if (L.encrypted) L.crypto.clearBuffer();
+  bleWrite(L, L.encrypted ? L.crypto.encrypt(req) : req);
+  uint32_t t0 = millis();
+  while (millis() - t0 < respTimeoutMs) {
+    if (!L.client->isConnected()) return false;
+    if (pumpRx(L, frame)) {
+      if (frame.size() < 5 || frame[0] != req[0] || (frame[1] & 0x7f) != req[1] ||
+          crc16(frame.data(), frame.size() - 2) != (frame[frame.size() - 2] | (frame[frame.size() - 1] << 8))) {
+        // not the answer to this request (e.g. a message the station sends on
+        // its own right after pairing): skip it and keep waiting
+        String h;
+        for (size_t i = 0; i < frame.size() && i < 8; i++) {
+          char b[4];
+          snprintf(b, sizeof b, "%02x ", frame[i]);
+          h += b;
+        }
+        Serial.printf("[modbus] skipped a frame while reading reg %u (%u bytes: %s)\n", addr, (unsigned)frame.size(),
+                      h.c_str());
+        frame.clear();
+        if (L.encrypted) L.crypto.clearBuffer();
+        if (L.encrypted && !L.sessionHasData) {
+          // garbage straight after pairing = the two sides ended up with
+          // different session keys (seen on the AORA10's first connection).
+          // Waiting doesn't help; a fresh pairing does.
+          Serial.printf("[ble %s] session key mismatch, pairing again\n", L.dev.addr.c_str());
+          L.client->disconnect();
+          return false;
+        }
+        continue;
+      }
+      if (frame[1] & 0x80) {
+        if (!quietModbus) Serial.printf("[modbus] exception 0x%02x (reg %u)\n", frame[2], addr);
+        return false;
+      }
+      return true;
+    }
+    delay(5);
+  }
+  if (!quietModbus) Serial.printf("[modbus %s] timeout (reg %u)\n", L.dev.addr.c_str(), addr);
+  return false;
+}
+
+static bool readRegisters(Link &L, uint16_t addr, uint16_t count, Bytes &payload) {
+  Bytes frame;
+  Bytes req = withCrc({0x01, 0x03, (uint8_t)(addr >> 8), (uint8_t)addr, (uint8_t)(count >> 8), (uint8_t)count});
+  if (!transact(L, req, frame)) return false;
+  payload.assign(frame.begin() + 3, frame.end() - 2);
+  return payload.size() == count * 2u;
+}
+
+static bool writeRegister(Link &L, uint16_t addr, uint16_t value) {
+  Bytes req = withCrc({0x01, 0x06, (uint8_t)(addr >> 8), (uint8_t)addr, (uint8_t)(value >> 8), (uint8_t)value});
+  Bytes frame;
+  if (!transact(L, req, frame)) return false;
+  return frame.size() == 8 && frame[1] == 0x06 && ((frame[4] << 8) | frame[5]) == value;
+}
+
+static uint16_t u16(const Bytes &p, uint16_t base, uint16_t reg) {
+  size_t i = (reg - base) * 2;
+  return (p[i] << 8) | p[i + 1];
+}
+
+static String swapString(const Bytes &p, size_t off, size_t n) {
+  String s;
+  for (size_t i = off; i + 1 < off + n; i += 2) {
+    if (p[i + 1]) s += (char)p[i + 1];
+    if (p[i]) s += (char)p[i];
+  }
+  s.trim();
+  return s;
+}
+
+static void poll(Link &L) {
+  // A button press must not wait for a whole poll (three encrypted reads):
+  // stop between reads as soon as a command is queued.
+  auto cmdWaiting = [] { return uxQueueMessagesWaiting(cmdQueue) > 0; };
+  Bytes a, b, c;
+  bool okA = readRegisters(L, 100, 20, a);  // 102 SOC, 110.. model
+  bool skip = !okA && !L.sessionHasData;    // a fresh session that can't answer is dead
+  bool aborted = cmdWaiting();
+  bool okB = !skip && !aborted && readRegisters(L, 140, 8, b);  // DC out, AC out, DC in, AC in
+  aborted = aborted || cmdWaiting();
+  bool okC = !skip && !aborted && readRegisters(L, REG_AC, 2, c);  // AC / DC output switches
+
+  {
+    Lock l;
+    Status &st = L.status;
+    if (okA) {
+      String m = swapString(a, (110 - 100) * 2, 12);
+      if (m.length()) st.model = m;
+      st.soc = u16(a, 100, 102);
+      Energy &E = L.energy;
+      if (st.soc >= 100 && E.lastSoc >= 0 && E.lastSoc < 100) {  // just reached full: start over
+        Serial.printf("[energy No.%d] 100%%: totals reset (in %.0f Wh, out %.0f Wh)\n",
+                      (int)(&L - links) + 1, E.inWh, E.outWh);
+        E.inWh = E.outWh = 0;
+        E.saveNow = true;
+        uint32_t cap = capWh[(int)(&L - links)];
+        if (cap > 0) {  // full charge: the meter starts from the rated capacity
+          E.remWh = cap;
+          E.remValid = true;
+          E.remEst = false;
+        }
+      }
+      {
+        uint32_t cap = capWh[(int)(&L - links)];
+        if (!E.remValid && cap > 0 && st.soc >= 0) {  // no full charge seen yet: estimate from the %
+          E.remWh = cap * constrain(st.soc, 0, 100) / 100.0f;
+          E.remValid = true;
+          E.remEst = st.soc < 100;
+          E.saveNow = true;
+          Serial.printf("[energy No.%d] remaining set from %d%%: %.0f Wh\n", (int)(&L - links) + 1, st.soc, E.remWh);
+        }
+        // after a reboot or a gap the meter may be stale: if it is more than
+        // 5 points away from the station's %, start again from the %
+        if (E.remValid && E.remCheck && cap > 0 && st.soc >= 0) {
+          float pct = E.remWh * 100.0f / cap;
+          if (fabsf(pct - st.soc) > 5.0f) {
+            Serial.printf("[energy No.%d] meter %.1f%% vs station %d%%: reset from the %%\n", (int)(&L - links) + 1,
+                          pct, st.soc);
+            E.remWh = cap * constrain(st.soc, 0, 100) / 100.0f;
+            E.remEst = st.soc < 100;
+            E.saveNow = true;
+          }
+          E.remCheck = false;
+        }
+      }
+      if (E.lastSoc != st.soc) {
+        E.lastSoc = st.soc;
+        E.dirty = true;
+      }
+    }
+    if (okB) {
+      st.dcOut = u16(b, 140, 140);
+      st.acOut = u16(b, 140, 142);
+      st.dcIn = u16(b, 140, 144);
+      st.acIn = u16(b, 140, 146);
+      {
+        int li = (int)(&L - links);
+        int sb = (st.acOn == 1 ? sbAC[li] : 0) + (st.dcOn == 1 ? sbDC[li] : 0);  // standby power
+        L.energy.sample(st.acIn + st.dcIn, st.acOut + st.dcOut + sb, millis());
+        Energy &E = L.energy;
+        if (E.remValid) E.remWh = constrain(E.remWh, 0.0f, (float)capWh[li]);
+      }
+    }
+    if (okC) {
+      uint16_t ac = u16(c, REG_AC, REG_AC), dc = u16(c, REG_AC, REG_DC);
+      if (!L.busyAC) st.acOn = ac <= 1 ? ac : -1;
+      if (!L.busyDC) st.dcOn = dc <= 1 ? dc : -1;
+    }
+    st.valid = st.valid || okA;
+    requestRender();
+  }
+  if (aborted) {  // handle the command now, finish reading shortly after
+    L.nextPoll = millis() + 300;
+    return;
+  }
+  bool any = okA || okB || okC;
+  L.failedPolls = any ? 0 : L.failedPolls + 1;
+  // a fresh session gets two polls before it is given up on
+  bool deadSession = !any && !L.sessionHasData && L.failedPolls >= 2;
+  L.sessionHasData = L.sessionHasData || any;
+  if (deadSession || L.failedPolls >= MAX_FAILED_POLLS) {
+    Serial.printf("[ble %s] reads keep failing, reconnecting\n", L.dev.addr.c_str());
+    L.failedPolls = 0;
+    setConn(L, "RECONNECTING");
+    dropLink(L);
+    return;
+  }
+  setConn(L, (okA && okB && okC) ? "CONNECTED" : "READ ERROR");
+}
+
+// ---- scanning ----
+struct Advert {
+  char addr[18];
+  char name[40];
+  uint8_t type;
+  int8_t rssi;
+};
+static QueueHandle_t advQueue;
+static const uint32_t SEEN_FRESH_MS = 15000;  // a station seen this recently is worth connecting to
+
+static bool isBluettiName(const std::string &n) {
+  static const char *prefixes[] = {"AORA", "EL", "AC", "EB", "EP", "PR", "AP", "Handsfree"};
+  for (auto p : prefixes)
+    if (n.rfind(p, 0) == 0 && n.size() > 6) return true;
+  return false;
+}
+
+class ScanCB : public NimBLEAdvertisedDeviceCallbacks {
+  void onResult(NimBLEAdvertisedDevice *d) override {
+    std::string name = d->getName();
+    if (!isBluettiName(name) && !d->isAdvertisingService(SVC_UUID)) return;
+    Advert a = {};
+    strlcpy(a.addr, d->getAddress().toString().c_str(), sizeof(a.addr));
+    strlcpy(a.name, name.c_str(), sizeof(a.name));
+    a.type = d->getAddress().getType();
+    a.rssi = d->getRSSI();
+    xQueueSend(advQueue, &a, 0);
+  }
+};
+static ScanCB scanCB;
+
+// Scanning shares the one radio with the open connections. A near-100 % scan
+// starves them (timeouts, bad frames, dropped links), so while any station is
+// connected the scan only listens a small part of the time.
+static int scanDuty = -1;  // 0 = light, 1 = full, -1 = not scanning
+static void startScan(bool full) {
+  NimBLEScan *scan = NimBLEDevice::getScan();
+  int want = full ? 1 : 0;
+  if (scan->isScanning() && scanDuty == want) return;
+  if (scan->isScanning()) scan->stop();
+  scan->clearResults();
+  if (full) {
+    scan->setInterval(100);
+    scan->setWindow(99);
+  } else {
+    scan->setInterval(320);  // listen 40 ms of every 320 ms
+    scan->setWindow(40);
+  }
+  scanDuty = want;
+  scan->start(0, nullptr, false);
+}
+
+static void stopScan() {
+  NimBLEScan *scan = NimBLEDevice::getScan();
+  if (scan->isScanning()) scan->stop();
+  scan->clearResults();
+  scanDuty = -1;
+}
+
+static int findDevice(const String &addr) {
+  for (size_t i = 0; i < found.size(); i++)
+    if (found[i].addr == addr) return i;
+  return -1;
+}
+
+static void drainAdverts() {
+  Lock l;
+  Advert a;
+  while (xQueueReceive(advQueue, &a, 0) == pdTRUE) {
+    int i = findDevice(a.addr);
+    if (i < 0) {
+      Device d;
+      d.addr = a.addr;
+      d.type = a.type;
+      int s = slotOf(d.addr);
+      d.name = a.name[0] ? String(a.name) : s >= 0 ? slots[s].name : String();
+      found.push_back(d);
+      i = found.size() - 1;
+      Serial.printf("  found %s '%s' rssi=%d\n", a.addr, a.name, a.rssi);
+    } else if (a.name[0] && found[i].name != a.name) {
+      found[i].name = a.name;
+    }
+    found[i].rssi = a.rssi;
+    found[i].seen = millis();
+    if (listOpen) requestRender();
+  }
+}
+
+// Connect link L to its station (scan must be stopped).
+static bool doConnect(Link &L) {
+  Serial.printf("[ble] connecting to No.%d %s (%s)\n", (int)(&L - links) + 1, L.dev.name.c_str(), L.dev.addr.c_str());
+  setConn(L, "CONNECTING");
+  if (!L.client) {
+    L.client = NimBLEDevice::createClient();
+    L.client->setConnectTimeout(5);
+  }
+  if (!L.client->connect(NimBLEAddress(L.dev.addr.c_str(), L.dev.type))) {
+    Serial.println("[ble] connect failed");
+    return false;
+  }
+  NimBLERemoteService *svc = L.client->getService(SVC_UUID);
+  if (!svc) {
+    Serial.println("[ble] service FF00 not found");
+    L.client->disconnect();
+    return false;
+  }
+  NimBLERemoteCharacteristic *notifyChr = svc->getCharacteristic(NOTIFY_UUID);
+  L.writeChr = svc->getCharacteristic(WRITE_UUID);
+  if (!notifyChr || !L.writeChr) {
+    L.client->disconnect();
+    return false;
+  }
+  xQueueReset(L.rx);
+  L.crypto.reset();
+  L.sessionHasData = false;
+  L.failedPolls = 0;
+  L.encrypted = false;
+  L.challengeSeen = false;
+  L.plainBuf.clear();
+  QueueHandle_t q = L.rx;
+  auto cb = [q](NimBLERemoteCharacteristic *, uint8_t *data, size_t len, bool) {
+    Chunk c;
+    c.len = min(len, sizeof(c.data));
+    memcpy(c.data, data, c.len);
+    xQueueSend(q, &c, 0);
+  };
+  // Acknowledged CCCD write (some models ignore an unacknowledged one).
+  if (!notifyChr->subscribe(true, cb, true)) {
+    L.client->disconnect();
+    return false;
+  }
+  return true;
+}
+
+// ---- commands from the UI to the Bluetooth task ----
+struct Cmd {
+  // OpenList / CloseList: the station list screen opened / closed.
+  // Toggle: write an output on one station.
+  enum Kind : uint8_t { OpenList, CloseList, Toggle, Dump } kind;
+  int16_t slot, reg, target, was;
+};
+
+static void send(Cmd::Kind k, int slot = 0, int reg = 0, int target = 0, int was = 0) {
+  Cmd cmd{k, (int16_t)slot, (int16_t)reg, (int16_t)target, (int16_t)was};
+  xQueueSend(cmdQueue, &cmd, 0);
+}
+
+static bool waitForCmd(uint32_t ms) {
+  Cmd c;
+  return xQueuePeek(cmdQueue, &c, pdMS_TO_TICKS(ms)) == pdTRUE;
+}
+
+static void doToggle(Link &L, uint16_t reg, int target, int was) {
+  bool isAC = reg == REG_AC;
+  Serial.printf("[ctrl No.%d] %s -> %s\n", (int)(&L - links) + 1, isAC ? "AC" : "DC", target ? "ON" : "OFF");
+  bool ok = L.st == Link::Live && writeRegister(L, reg, target);
+  {
+    Lock l;
+    if (!ok) {
+      (isAC ? L.status.acOn : L.status.dcOn) = was;  // put it back
+      errorSoundPending = true;
+      flash = isAC ? "AC FAILED" : "DC FAILED";
+      flashUntil = millis() + 4000;
+    }
+    (isAC ? L.busyAC : L.busyDC) = false;
+  }
+  requestRender();
+  // read back quickly, then keep reading every second for a while so the
+  // switch state and the watts settle on screen without waiting 5 s
+  L.fastUntil = millis() + FAST_POLL_WINDOW_MS;
+  L.nextPoll = millis() + FIRST_REREAD_MS;
+}
+
+// ---- register survey (serial command 'D') ----
+// Reads every holding register 0-7999 of one station (read-only, function
+// 0x03) and prints the ones that answer, so unknown values such as the
+// battery capacity can be found. Values that look like ~3014 Wh are listed
+// at the end. Any button press stops it.
+static const uint16_t DUMP_END = 8000, DUMP_BLOCK = 20, DUMP_SUB = 5;
+
+static std::vector<uint16_t> candVal;
+static void dumpLine(uint16_t addr, const Bytes &p, std::vector<uint16_t> &cand) {
+  String line = String("R") + addr + ":";
+  for (size_t i = 0; i + 1 < p.size(); i += 2) {
+    uint16_t v = (p[i] << 8) | p[i + 1];
+    line += ' ';
+    line += v;
+    if ((v >= 2900 && v <= 3200) || (v >= 29000 && v <= 32000) || v == 128 || v == 1280 || v == 12800) {
+      cand.push_back(addr + i / 2);
+      candVal.push_back(v);
+    }
+  }
+  Serial.println(line.c_str());
+  Serial.flush();
+  delay(30);  // let the USB serial catch up: lines were getting cut
+}
+
+static void doDump(Link &L, int slotNo) {
+  if (L.st != Link::Live) {
+    Serial.printf("[dump] No.%d is not connected\n", slotNo);
+    return;
+  }
+  Serial.printf("==== DUMP No.%d %s (%s) ====\n", slotNo, L.status.model.c_str(), L.dev.addr.c_str());
+  Serial.println("format: R<first register>: values (decimal) ...");
+  respTimeoutMs = 800;
+  quietModbus = true;
+  std::vector<uint16_t> cand;
+  candVal.clear();
+  uint32_t t0 = millis();
+  int okBlocks = 0;
+  bool aborted = false;
+  for (uint16_t a = 0; a < DUMP_END; a += DUMP_BLOCK) {
+    bleBeat = millis();
+    if (uxQueueMessagesWaiting(cmdQueue) > 0) { aborted = true; break; }
+    if (!L.client->isConnected()) { Serial.println("[dump] disconnected"); break; }
+    if (a % 1000 == 0) Serial.printf("[dump] %u...\n", a);
+    Bytes p;
+    uint32_t t = millis();
+    if (readRegisters(L, a, DUMP_BLOCK, p)) {
+      dumpLine(a, p, cand);
+      okBlocks++;
+      continue;
+    }
+    // a quick refusal (exception) may mean only part of the block is valid
+    if (millis() - t > 500) continue;  // no answer at all: skip the block
+    for (uint16_t b = a; b < a + DUMP_BLOCK; b += DUMP_SUB) {
+      Bytes q;
+      if (readRegisters(L, b, DUMP_SUB, q)) dumpLine(b, q, cand);
+    }
+  }
+  respTimeoutMs = RESPONSE_TIMEOUT_MS;
+  quietModbus = false;
+  Serial.printf("==== DUMP END No.%d: %d blocks, %lu s%s ====\n", slotNo, okBlocks,
+                (unsigned long)((millis() - t0) / 1000), aborted ? " (stopped by a button)" : "");
+  String c = "candidates reg=value (2900-3200, 29000-32000, 128, 1280, 12800):";
+  for (size_t k = 0; k < cand.size(); k++) {
+    c += ' ';
+    c += cand[k];
+    c += '=';
+    c += candVal[k];
+  }
+  Serial.println(c.c_str());
+  L.failedPolls = 0;
+  L.nextPoll = millis();
+}
+
+static void handleCmd(const Cmd &c) {
+  switch (c.kind) {
+    case Cmd::OpenList:
+      Serial.println("[ble] station list open: scanning");
+      break;  // scanning starts in bleStep while listOpen
+    case Cmd::CloseList:
+      break;
+    case Cmd::Toggle:
+      if (c.slot >= 0 && c.slot < MAX_SLOTS) doToggle(links[c.slot], c.reg, c.target, c.was);
+      break;
+    case Cmd::Dump:
+      if (c.slot >= 0 && c.slot < MAX_SLOTS) doDump(links[c.slot], c.slot + 1);
+      break;
+  }
+}
+
+// Keep links[i] in step with slots[i] (registrations change from the UI).
+static void reconcileLinks() {
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    bool changed;
+    {
+      Lock l;
+      changed = links[i].dev.addr != slots[i].addr;
+    }
+    if (!changed) continue;
+    dropLink(links[i]);
+    {
+      Lock l;
+      links[i].dev = slots[i];
+      links[i].status = Status();
+      links[i].conn = "SEARCHING";
+      links[i].retryAt = 0;
+    }
+    loadEnergy(i);  // stored totals for the station now in this number (or zero)
+  }
+}
+
+// One pass over everything: commands, scanning, and each registered station.
+static void bleStep() {
+  Cmd cmd;
+  if (xQueueReceive(cmdQueue, &cmd, 0) == pdTRUE) {
+    handleCmd(cmd);
+    return;
+  }
+  reconcileLinks();
+  drainAdverts();
+  if (registeredCount() == 0 && !listOpen) {  // nothing registered: show the list
+    listPage = PAGE_NEAR;
+    listOpen = true;
+    requestRender();
+  }
+
+  // scan while the list is open or any registered station is not connected;
+  // no scan during a key exchange, and only a light scan while others are connected
+  bool needScan = listOpen, anyConnected = false, anyHandshake = false;
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    if (!links[i].dev.valid()) continue;
+    if (links[i].st == Link::Off) needScan = true;
+    if (links[i].st == Link::Live) anyConnected = true;
+    if (links[i].st == Link::Handshake) anyHandshake = true;
+  }
+  if (anyHandshake) stopScan();
+  else if (needScan) startScan(!anyConnected || (listOpen && listPage == PAGE_NEAR));
+  else stopScan();
+
+  // write energy totals now and then (and right away after a 100 % reset)
+  static uint32_t lastEnergySave = 0;
+  bool periodic = millis() - lastEnergySave >= ENERGY_SAVE_MS;
+  if (periodic) lastEnergySave = millis();
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    Energy &E = links[i].energy;
+    if (links[i].dev.valid() && (E.saveNow || (periodic && E.dirty))) {
+      if (uxQueueMessagesWaiting(cmdQueue) > 0) return;  // a button press goes first
+      saveEnergy(i);
+    }
+  }
+
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    Link &L = links[i];
+    if (!L.dev.valid()) continue;
+    switch (L.st) {
+      case Link::Off: {
+        // connect once it has been seen advertising (connecting blind would
+        // block the other stations for the whole connect timeout)
+        bool fresh;
+        {
+          Lock l;
+          int f = findDevice(L.dev.addr);
+          fresh = f >= 0 && found[f].seen && millis() - found[f].seen < SEEN_FRESH_MS;
+          if (f >= 0) L.dev.type = found[f].type;
+        }
+        if (!fresh) {
+          if (strcmp(L.conn, "SEARCHING") != 0) setConn(L, "SEARCHING");
+          break;
+        }
+        if (!due(L.retryAt)) break;
+        if (anyHandshake) break;  // one key exchange at a time
+        stopScan();
+        if (doConnect(L)) {
+          anyHandshake = true;
+          setConn(L, "PAIRING");
+          setSt(L, Link::Handshake);
+        } else {
+          setConn(L, "SEARCHING");
+          L.retryAt = millis() + 3000;
+        }
+        break;
+      }
+      case Link::Handshake: {
+        Bytes ignored;
+        pumpRx(L, ignored);
+        if (!L.client->isConnected()) {
+          setSt(L, Link::Off);
+          setConn(L, "SEARCHING");
+        } else if (!L.challengeSeen && millis() - L.stSince > CHALLENGE_WAIT_MS) {
+          Serial.println("[ble] no challenge, assuming unencrypted device");
+          setSt(L, Link::Live);
+          setConn(L, "CONNECTED");
+          L.nextPoll = millis();
+        } else if (millis() - L.stSince > HANDSHAKE_TIMEOUT_MS) {
+          Serial.println("[ble] handshake timeout");
+          dropLink(L);
+        }
+        break;
+      }
+      case Link::Live:
+        if (!L.client->isConnected()) {
+          Serial.printf("[ble %s] disconnected\n", L.dev.addr.c_str());
+          {
+            Lock l;
+            L.busyAC = L.busyDC = false;
+          }
+          setSt(L, Link::Off);
+          setConn(L, "RECONNECTING");
+          L.retryAt = millis() + 1000;
+          break;
+        }
+        if (due(L.nextPoll)) {
+          L.nextPoll = millis() + pollInterval(L);
+          poll(L);
+        }
+        break;
+    }
+    // a button press anywhere jumps the queue
+    if (uxQueueMessagesWaiting(cmdQueue) > 0) return;
+  }
+  waitForCmd(10);
+}
+
+static void bleTask(void *) {
+  for (;;) {
+    bleBeat = millis();
+    bleStep();
+  }
+}
+
+// ================= UI (loop, core 1) =================
+static M5Canvas canvas(&M5.Display);
+static bool screenOn = true;
+
+// A VLW font kept in flash; M5GFX reads it through the wrapper.
+struct SmoothFont {
+  lgfx::PointerWrapper data;
+  lgfx::VLWfont font;
+  void load(const uint8_t *vlw) {
+    data.set(vlw);
+    font.loadFont(&data);
+  }
+};
+static SmoothFont fSoc, fPct, fVal, fBtn, fHdr, fLbl;
+
+static uint16_t C_BG, C_CARD, C_LINE, C_TEXT, C_SUB, C_GREEN, C_AMBER, C_RED, C_BLUE, C_OFF;
+
+struct Rect {
+  int x, y, w, h;
+  bool hit(int px, int py) const { return px >= x && px < x + w && py >= y && py < y + h; }
+};
+
+// ---- layout: 320x240 landscape. AC column on the left, DC on the right ----
+static const int SCR_W = 320, SCR_H = 240;
+static const int COL_W = 151, COL_L = 6, COL_R = 163;
+static const int SOC_BASE = 94;
+static const int CARD_Y = 106, CARD_H = 60;
+static const Rect R_AC = {COL_L, 172, COL_W, 64};  // about 19 x 8 mm on the glass
+static const Rect R_DC = {COL_R, 172, COL_W, 64};
+// Touch zones are larger than the drawn buttons: fingers often land on the
+// very bottom edge (y 236-239) or in the gaps, and those presses must count.
+static const Rect T_AC = {0, 166, 160, 90};
+static const Rect T_DC = {160, 166, 160, 90};
+static const Rect R_HEAD = {0, 0, 200, 40};  // tap: next station, hold 2 s: station list
+static const uint32_t HEAD_HOLD_MS = 2000;
+
+// Station list: registered No.1-4 on the left, nearby (scrolls) on the right
+static const Rect R_DONE = {246, 4, 68, 28};
+static const Rect R_ADD = {164, 4, 76, 28};  // registered page: go to nearby
+// registered page: 4 full-width rows
+static const int REG_X = 6, REG_W = 308, REG_TOP = 40, REG_ROW = 50;
+static const int CAP_X = 164, CAP_W = 44, SET_X = 212, SET_W = 44, DEL_X = 260, DEL_W = 50;  // buttons in a row
+// nearby page: full-width scrolling list
+static const int LIST_X = 6, LIST_W = 300, LIST_TOP = 40, LIST_BOT = 240, LIST_ROW = 50;
+
+// ---- touch (M5Unified) with the same tap / drag / release model as before ----
+class TouchInput {
+  bool down_ = false;
+  int16_t x_ = 0, y_ = 0, startX_ = 0, startY_ = 0, maxMove_ = 0;
+  bool tap_ = false, rel_ = false, relMoved_ = false;
+  int16_t tapX_ = 0, tapY_ = 0, relX_ = 0, relY_ = 0;
+  uint32_t downSince_ = 0;
+
+ public:
+  void update() {  // call after M5.update()
+    const auto &d = M5.Touch.getDetail();
+    bool pressed = d.isPressed();
+    if (pressed || d.wasClicked()) {
+      x_ = d.x;
+      y_ = d.y;
+    }
+    // A very short tap can start and end between two updates (e.g. while the
+    // screen is being drawn): we only see it as "clicked". Count it as a tap.
+    if (!pressed && !down_ && d.wasClicked()) {
+      tap_ = true;
+      tapX_ = startX_ = x_;
+      tapY_ = startY_ = y_;
+      maxMove_ = 0;
+      downSince_ = millis();
+      rel_ = true;
+      relMoved_ = false;
+      relX_ = x_;
+      relY_ = y_;
+      return;
+    }
+    if (pressed && !down_) {
+      tap_ = true;
+      tapX_ = startX_ = x_;
+      tapY_ = startY_ = y_;
+      maxMove_ = 0;
+      downSince_ = millis();
+    }
+    if (pressed) {
+      int m = abs(x_ - startX_);
+      if (abs(y_ - startY_) > m) m = abs(y_ - startY_);
+      if (m > maxMove_) maxMove_ = m;
+    }
+    if (!pressed && down_) {
+      rel_ = true;
+      relMoved_ = maxMove_ > 10;
+      relX_ = x_;
+      relY_ = y_;
+    }
+    down_ = pressed;
+  }
+  void reset() {  // forget any half-seen touch
+    down_ = tap_ = rel_ = relMoved_ = false;
+    maxMove_ = 0;
+  }
+  bool isDown() const { return down_; }
+  bool dragging() const { return down_ && maxMove_ > 10; }
+  uint32_t heldMs() const { return down_ ? millis() - downSince_ : 0; }
+  int16_t x() const { return x_; }
+  int16_t y() const { return y_; }
+  int16_t startX() const { return startX_; }
+  int16_t startY() const { return startY_; }
+  bool takeTap(int16_t &x, int16_t &y) {  // finger landed
+    if (!tap_) return false;
+    tap_ = false;
+    x = tapX_;
+    y = tapY_;
+    return true;
+  }
+  bool takeRelease(int16_t &x, int16_t &y, bool &moved) {  // finger lifted
+    if (!rel_) return false;
+    rel_ = false;
+    x = relX_;
+    y = relY_;
+    moved = relMoved_;
+    return true;
+  }
+};
+static TouchInput touch;
+
+static void loadFonts() {
+  fSoc.load(PF_SOC);
+  fPct.load(PF_PCT);
+  fVal.load(PF_VAL);
+  fBtn.load(PF_BTN);
+  fHdr.load(PF_HDR);
+  fLbl.load(PF_LBL);
+}
+
+// ---- CoreS3's own battery (AXP2101 via M5Unified) ----
+static int boardBat = -1;
+static bool boardCharging = false;
+static uint32_t lastBatRead = 0;
+
+static bool readBoardBattery() {
+  if (lastBatRead && millis() - lastBatRead < 10000) return false;
+  lastBatRead = millis();
+  int b = M5.Power.getBatteryLevel();
+  bool c = M5.Power.isCharging();
+  bool changed = b != boardBat || c != boardCharging;
+  boardBat = b;
+  boardCharging = c;
+  return changed;
+}
+
+// Small rounded badge with the registration number.
+static void drawBadge(int x, int cy, int number, uint16_t bg, uint16_t fg) {
+  canvas.fillRoundRect(x, cy - 11, 22, 22, 6, bg);
+  canvas.setFont(&fHdr.font);
+  canvas.setTextColor(fg);
+  canvas.setTextDatum(textdatum_t::middle_center);
+  canvas.drawString(String(number), x + 11, cy + 1);
+}
+
+// Main screen top row: "[n] MODEL >" on the left; status and the CoreS3 battery on the right.
+static void drawMainHeader() {
+  String title = S().model.length() ? S().model : activeSlot >= 0 ? deviceLabel(slots[activeSlot]) : String("BLUETTI");
+  int tx = 10;
+  if (activeSlot >= 0) {
+    drawBadge(8, 16, activeSlot + 1, C_BLUE, C_TEXT);
+    tx = 36;
+  }
+  canvas.setFont(&fHdr.font);
+  canvas.setTextColor(C_TEXT);
+  canvas.setTextDatum(textdatum_t::middle_left);
+  canvas.drawString(title, tx, 16);
+  if (registeredCount() >= 2) {
+    canvas.setTextColor(C_SUB);
+    canvas.drawString(">", tx + canvas.textWidth(title) + 6, 16);
+  }
+
+  // CoreS3 battery: outline + fill + percent (green while charging)
+  int bx = 262;
+  if (boardBat >= 0) {
+    uint16_t bc = boardCharging ? C_GREEN : boardBat <= 15 ? C_RED : C_SUB;
+    canvas.drawRoundRect(bx, 10, 20, 13, 2, bc);
+    canvas.fillRect(bx + 20, 13, 2, 6, bc);
+    canvas.fillRect(bx + 2, 12, max(1, 16 * boardBat / 100), 9, bc);
+    canvas.setFont(&fLbl.font);
+    canvas.setTextColor(bc);
+    canvas.setTextDatum(textdatum_t::middle_left);
+    canvas.drawString(String(boardBat) + "%", bx + 26, 16);
+  }
+
+  bool live = strcmp(connText(), "CONNECTED") == 0;
+  const char *msg = connText();
+  uint16_t col = live ? C_GREEN : C_AMBER;
+  if (flash && millis() < flashUntil) {
+    msg = flash;
+    col = C_RED;
+  }
+  canvas.setFont(&fLbl.font);
+  canvas.setTextColor(col);
+  canvas.setTextDatum(textdatum_t::middle_right);
+  canvas.drawString(msg, 250, 16);
+  canvas.fillCircle(250 - canvas.textWidth(msg) - 8, 16, 3, col);
+}
+
+// One column card: input watts on top, output watts below.
+static void drawPowerCard(int x, int inW, int outW) {
+  canvas.fillRoundRect(x, CARD_Y, COL_W, CARD_H, 10, C_CARD);
+  canvas.drawFastHLine(x + 10, CARD_Y + CARD_H / 2, COL_W - 20, C_LINE);
+  const char *labels[2] = {"IN", "OUT"};
+  int vals[2] = {inW, outW};
+  for (int i = 0; i < 2; i++) {
+    int cy = CARD_Y + 15 + i * 30;
+    canvas.setFont(&fLbl.font);
+    canvas.setTextColor(C_SUB);
+    canvas.setTextDatum(textdatum_t::middle_left);
+    canvas.drawString(labels[i], x + 10, cy);
+    canvas.setFont(&fVal.font);
+    canvas.setTextColor(vals[i] > 0 ? C_TEXT : C_SUB);
+    canvas.setTextDatum(textdatum_t::middle_right);
+    String v = vals[i] < 0 ? String("-") : String(vals[i]) + "W";
+    canvas.drawString(v, x + COL_W - 10, cy + 1);
+  }
+}
+
+static void drawSwitch(const Rect &r, const char *name, int on, bool busy) {
+  uint16_t bg = on == 1 ? C_GREEN : C_OFF;
+  canvas.fillRoundRect(r.x, r.y, r.w, r.h, 14, bg);
+  if (busy) canvas.drawRoundRect(r.x, r.y, r.w, r.h, 14, C_TEXT);
+  uint16_t fg = on == 1 ? C_BG : C_TEXT;
+  canvas.setFont(&fBtn.font);
+  canvas.setTextColor(fg);
+  canvas.setTextDatum(textdatum_t::middle_center);
+  canvas.drawString(name, r.x + 46, r.y + r.h / 2 + 1);
+  const char *st = busy ? "..." : on == 1 ? "ON" : on == 0 ? "OFF" : "-";
+  canvas.drawString(st, r.x + r.w - 40, r.y + r.h / 2 + 1);
+}
+
+// ---- DC off needs a 5 s hold on the DC button ----
+static const uint32_t DC_OFF_HOLD_MS = 5000;
+static volatile bool dcHolding = false;
+static volatile uint32_t dcHoldStart = 0;
+
+static uint32_t dcHoldLeft() {
+  if (!dcHolding) return 0;
+  uint32_t el = millis() - dcHoldStart;
+  return el >= DC_OFF_HOLD_MS ? 1 : DC_OFF_HOLD_MS - el;
+}
+
+// Energy panel right of the charge. A tap cycles 1H -> TOTAL -> REMAIN (remembered).
+enum EnergyMode : uint8_t { EM_HOUR, EM_TOTAL, EM_REMAIN, EM_COUNT };
+static uint8_t energyMode = EM_HOUR;
+
+static void saveEnergyMode() {
+  Preferences p;
+  p.begin("ui", false);
+  p.putUChar("emode", energyMode);
+  p.end();
+}
+static void loadEnergyMode() {
+  Preferences p;
+  p.begin("ui", true);
+  energyMode = p.getUChar("emode", EM_HOUR);
+  p.end();
+  if (energyMode >= EM_COUNT) energyMode = EM_HOUR;
+}
+static const Rect T_ENERGY = {0, 42, 320, 62};  // the whole charge row
+
+static void fmtWh(float wh, String &num, const char *&unit) {
+  char b[12];
+  if (wh < 9999.5f) {
+    snprintf(b, sizeof b, "%d", (int)(wh + 0.5f));
+    unit = "Wh";
+  } else {
+    snprintf(b, sizeof b, wh < 99950.0f ? "%.1f" : "%.0f", wh / 1000.0f);
+    unit = "kWh";
+  }
+  num = b;
+}
+
+static void drawEnergy(int x) {
+  const int Y = 38, H = 62, R = 314;
+  Link *L = A();
+  uint32_t now = millis();
+  uint16_t frame = energyMode == EM_TOTAL ? C_AMBER : energyMode == EM_REMAIN ? C_GREEN : 0;
+  uint16_t lblCol = frame ? frame : C_SUB;
+  canvas.fillRoundRect(x, Y, R - x, H, 10, C_CARD);
+  if (frame) {
+    canvas.drawRoundRect(x, Y, R - x, H, 10, frame);
+    canvas.drawRoundRect(x + 1, Y + 1, R - x - 2, H - 2, 9, frame);
+  }
+  canvas.drawFastHLine(x + 8, Y + H / 2, R - x - 16, C_LINE);
+
+  const char *label[2];
+  String num[2] = {"--", "--"};
+  const char *unit[2] = {"Wh", "Wh"};
+  bool bright[2] = {false, false};
+  if (energyMode == EM_REMAIN) {
+    // remaining energy and the % worked out from it (finer than the station's %)
+    uint32_t cap = activeSlot >= 0 ? capWh[activeSlot] : 0;
+    bool est = L && L->energy.remEst;
+    label[0] = cap == 0 ? "SET CAP" : est ? "REMAIN ~" : "REMAIN";
+    label[1] = "CALC";
+    unit[1] = "%";
+    if (L && cap > 0 && L->energy.remValid) {
+      float r = L->energy.remWh;
+      fmtWh(r, num[0], unit[0]);
+      char b[12];
+      snprintf(b, sizeof b, "%.1f", r * 100.0f / cap);
+      num[1] = b;
+      bright[0] = bright[1] = true;
+    }
+  } else {
+    bool total = energyMode == EM_TOTAL;
+    label[0] = total ? "TOTAL IN" : "1H IN";
+    label[1] = total ? "TOTAL OUT" : "1H OUT";
+    bool have = L && S().valid && (total || L->energy.lastAt);
+    for (int i = 0; i < 2; i++) {
+      if (!have) continue;
+      const Energy &E = L->energy;
+      float v = total ? (i == 0 ? E.inWh : E.outWh) : (i == 0 ? E.hourIn(now) : E.hourOut(now));
+      fmtWh(v, num[i], unit[i]);
+      bright[i] = v >= 0.5f;
+    }
+  }
+  for (int i = 0; i < 2; i++) {
+    int cy = Y + 16 + i * 30;
+    canvas.setFont(&fLbl.font);
+    canvas.setTextDatum(textdatum_t::middle_left);
+    canvas.setTextColor(lblCol);
+    canvas.drawString(label[i], x + 9, cy);
+    canvas.setTextDatum(textdatum_t::middle_right);
+    canvas.setTextColor(C_SUB);
+    canvas.drawString(unit[i], R - 9, cy + 3);
+    int uw = canvas.textWidth(unit[i]);
+    canvas.setFont(&fBtn.font);
+    canvas.setTextColor(bright[i] ? C_TEXT : C_SUB);
+    canvas.drawString(num[i], R - 9 - uw - 4, cy + 1);
+  }
+}
+
+static void renderStatus() {
+  drawMainHeader();
+
+  // charge: big number on the left, bar to its right
+  bool have = S().soc >= 0;
+  int soc = constrain(S().soc, 0, 100);
+  String s = have ? String(soc) : String("--");
+  canvas.setFont(&fSoc.font);
+  int sw = canvas.textWidth(s);
+  canvas.setTextColor(have ? C_TEXT : C_SUB);
+  canvas.setTextDatum(textdatum_t::baseline_left);
+  canvas.drawString(s, 10, SOC_BASE);
+  canvas.setFont(&fPct.font);
+  canvas.drawString("%", 10 + sw + 4, SOC_BASE);
+  drawEnergy(10 + sw + 4 + canvas.textWidth("%") + 10);
+
+  // While DC is being held off, the finger covers the DC button: show the
+  // countdown large across the top instead, over the charge display.
+  uint32_t left = dcHoldLeft();
+  if (left > 0) {
+    const int PX = 6, PY = 32, PW = 308, PH = 70;
+    canvas.fillRoundRect(PX, PY, PW, PH, 12, C_CARD);
+    canvas.drawRoundRect(PX, PY, PW, PH, 12, C_RED);
+    canvas.drawRoundRect(PX + 1, PY + 1, PW - 2, PH - 2, 11, C_RED);
+    canvas.setFont(&fSoc.font);
+    canvas.setTextColor(C_RED);
+    canvas.setTextDatum(textdatum_t::baseline_center);
+    canvas.drawString(String((left + 999) / 1000), PX + 44, PY + 62);
+    canvas.setTextDatum(textdatum_t::middle_left);
+    canvas.setFont(&fBtn.font);
+    canvas.setTextColor(C_TEXT);
+    canvas.drawString("DC OFF", PX + 92, PY + 22);
+    canvas.setFont(&fLbl.font);
+    canvas.setTextColor(C_SUB);
+    canvas.drawString("KEEP HOLDING / LIFT TO CANCEL", PX + 92, PY + 44);
+    int full = PW - 92 - 14;
+    int done = full - (int)((uint64_t)full * left / DC_OFF_HOLD_MS);
+    canvas.fillRoundRect(PX + 92, PY + 56, full, 7, 3, C_LINE);
+    if (done > 0) canvas.fillRoundRect(PX + 92, PY + 56, done, 7, 3, C_RED);
+  }
+
+  drawPowerCard(COL_L, S().acIn, S().acOut);
+  drawPowerCard(COL_R, S().dcIn, S().dcOut);
+  drawSwitch(R_AC, "AC", S().acOn, A() && A()->busyAC);
+  drawSwitch(R_DC, "DC", S().dcOn, A() && A()->busyDC);
+}
+
+// ---- station list ----
+static int listScroll = 0;   // pixels scrolled in the nearby list
+static int delConfirm = -1;  // slot waiting for a second tap on its delete button
+static uint32_t delConfirmUntil = 0;
+
+static int listMaxScroll() {
+  int h = (int)found.size() * LIST_ROW - (LIST_BOT - LIST_TOP);
+  return h > 0 ? h : 0;
+}
+
+static void drawListHeader(const char *title, const char *sub) {
+  canvas.setFont(&fHdr.font);
+  canvas.setTextColor(C_TEXT);
+  canvas.setTextDatum(textdatum_t::middle_left);
+  canvas.drawString(title, 10, 18);
+  if (sub) {
+    int w = canvas.textWidth(title);
+    canvas.setFont(&fLbl.font);
+    canvas.setTextColor(C_SUB);
+    canvas.drawString(sub, 10 + w + 8, 19);
+  }
+}
+
+static void drawHeaderButton(const Rect &r, const char *t, uint16_t bg, uint16_t fg) {
+  canvas.setFont(&fHdr.font);
+  canvas.fillRoundRect(r.x, r.y, r.w, r.h, 8, bg);
+  canvas.setTextColor(fg);
+  canvas.setTextDatum(textdatum_t::middle_center);
+  canvas.drawString(t, r.x + r.w / 2, r.y + r.h / 2 + 1);
+}
+
+static void drawListFlash() {  // feedback ("ADDED AS No.2" etc.) over the title
+  if (!(flash && millis() < flashUntil)) return;
+  canvas.setFont(&fLbl.font);
+  int w = canvas.textWidth(flash) + 16;
+  canvas.fillRoundRect(6, 4, w, 28, 8, C_CARD);
+  canvas.setTextColor(C_AMBER);
+  canvas.setTextDatum(textdatum_t::middle_left);
+  canvas.drawString(flash, 14, 19);
+}
+
+// Registered No.1-4: tap = show on the main screen, SET = standby watts, DEL = delete
+static void renderRegistered() {
+  drawListHeader("REGISTERED", nullptr);
+  drawHeaderButton(R_ADD, "+ ADD", registeredCount() < MAX_SLOTS ? C_BLUE : C_OFF, C_TEXT);
+  drawHeaderButton(R_DONE, "DONE", registeredCount() ? C_GREEN : C_OFF, registeredCount() ? C_BG : C_SUB);
+  drawListFlash();
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    int y = REG_TOP + i * REG_ROW, h = REG_ROW - 5, cy = y + h / 2;
+    bool used = slots[i].valid(), act = i == activeSlot;
+    canvas.fillRoundRect(REG_X, y, REG_W, h, 8, act ? C_BLUE : C_CARD);
+    drawBadge(REG_X + 8, cy, i + 1, used ? (act ? C_TEXT : C_BLUE) : C_LINE, used ? (act ? C_BLUE : C_TEXT) : C_SUB);
+    canvas.setTextDatum(textdatum_t::middle_left);
+    if (!used) {
+      canvas.setFont(&fLbl.font);
+      canvas.setTextColor(C_SUB);
+      canvas.drawString("EMPTY  (tap to add)", REG_X + 40, cy + 1);
+      continue;
+    }
+    canvas.setFont(&fHdr.font);
+    canvas.setTextColor(C_TEXT);
+    String name = deviceLabel(slots[i]);
+    canvas.drawString(name, REG_X + 40, y + 14);
+    int nameEnd = REG_X + 40 + canvas.textWidth(name);
+    canvas.setFont(&fLbl.font);
+    canvas.setTextColor(act ? C_TEXT : C_SUB);
+    if (nameEnd + 8 + canvas.textWidth("00:00") < CAP_X - 4)
+      canvas.drawString(slots[i].addr.substring(12), nameEnd + 8, y + 15);  // end of the address
+    // connection dot, rated capacity and standby watts underneath
+    uint16_t dot = links[i].st == Link::Live ? C_GREEN : links[i].st == Link::Handshake ? C_AMBER : C_LINE;
+    canvas.fillCircle(REG_X + 44, y + 33, 4, dot);
+    String sub = (capWh[i] ? String(capWh[i]) + "Wh" : String("CAP --")) + "  " + String((int)sbAC[i]) + "/" +
+                 String((int)sbDC[i]) + "W";
+    canvas.drawString(sub, REG_X + 52, y + 33);
+    // buttons
+    bool armed = delConfirm == i && millis() < delConfirmUntil;
+    canvas.fillRoundRect(CAP_X, y + 6, CAP_W, h - 12, 6, capWh[i] ? C_OFF : C_AMBER);
+    canvas.fillRoundRect(SET_X, y + 6, SET_W, h - 12, 6, C_OFF);
+    canvas.fillRoundRect(DEL_X, y + 6, DEL_W, h - 12, 6, armed ? C_RED : C_OFF);
+    canvas.setTextColor(C_TEXT);
+    canvas.setTextDatum(textdatum_t::middle_center);
+    canvas.drawString("CAP", CAP_X + CAP_W / 2, cy + 1);
+    canvas.drawString("W", SET_X + SET_W / 2, cy + 1);
+    canvas.drawString(armed ? "OK?" : "DEL", DEL_X + DEL_W / 2, cy + 1);
+  }
+}
+
+// Nearby stations: no limit, drag to scroll, tap = register
+static void renderNearby() {
+  String sub = String((int)found.size()) + " FOUND";
+  drawListHeader("NEARBY", sub.c_str());
+  drawHeaderButton(R_DONE, "BACK", C_OFF, C_TEXT);
+  drawListFlash();
+  listScroll = constrain(listScroll, 0, listMaxScroll());
+  canvas.setClipRect(0, LIST_TOP, 320, LIST_BOT - LIST_TOP);
+  if (found.empty()) {
+    canvas.setFont(&fHdr.font);
+    canvas.setTextColor(C_SUB);
+    canvas.setTextDatum(textdatum_t::middle_center);
+    canvas.drawString("Searching...", 160, (LIST_TOP + LIST_BOT) / 2);
+  }
+  for (int i = 0; i < (int)found.size(); i++) {
+    int y = LIST_TOP + i * LIST_ROW - listScroll, h = LIST_ROW - 5;
+    if (y + LIST_ROW < LIST_TOP || y > LIST_BOT) continue;
+    int reg = slotOf(found[i].addr);
+    canvas.fillRoundRect(LIST_X, y, LIST_W, h, 8, C_CARD);
+    canvas.setFont(&fHdr.font);
+    canvas.setTextColor(C_TEXT);
+    canvas.setTextDatum(textdatum_t::middle_left);
+    canvas.drawString(deviceLabel(found[i]), LIST_X + 10, y + 14);
+    canvas.setFont(&fLbl.font);
+    canvas.setTextColor(C_SUB);
+    String info = found[i].addr + "   " + String((int)found[i].rssi) + " dBm";
+    canvas.drawString(info, LIST_X + 10, y + 33);
+    if (reg >= 0) {
+      canvas.setTextColor(C_SUB);
+      canvas.setTextDatum(textdatum_t::middle_right);
+      canvas.drawString("REGISTERED", LIST_X + LIST_W - 40, y + h / 2);
+      drawBadge(LIST_X + LIST_W - 32, y + h / 2, reg + 1, C_BLUE, C_TEXT);
+    } else {
+      canvas.setFont(&fHdr.font);
+      canvas.setTextColor(C_GREEN);
+      canvas.setTextDatum(textdatum_t::middle_right);
+      canvas.drawString("+ ADD", LIST_X + LIST_W - 10, y + h / 2);
+    }
+  }
+  canvas.clearClipRect();
+  int maxS = listMaxScroll();
+  if (maxS > 0) {  // scroll indicator
+    int track = LIST_BOT - LIST_TOP - 4;
+    int thumb = max(16, track * (LIST_BOT - LIST_TOP) / ((int)found.size() * LIST_ROW));
+    int ty = LIST_TOP + 2 + (track - thumb) * listScroll / maxS;
+    canvas.fillRoundRect(LIST_X + LIST_W + 4, ty, 4, thumb, 2, C_SUB);
+  }
+}
+
+static void renderList() {
+  Lock l;
+  if (listPage == PAGE_NEAR) renderNearby();
+  else renderRegistered();
+}
+
+static void sndTap();
+
+// ---- standby power editor (SET W on a registered row) ----
+static int sbEdit = -1;  // slot being edited, -1 = closed
+static const Rect SB_AC_MINUS = {150, 62, 52, 48}, SB_AC_PLUS = {262, 62, 52, 48};
+static const Rect SB_DC_MINUS = {150, 120, 52, 48}, SB_DC_PLUS = {262, 120, 52, 48};
+static const Rect SB_DEFAULT = {6, 186, 150, 48}, SB_DONE = {164, 186, 150, 48};
+
+static void drawSbButton(const Rect &r, const char *t, uint16_t bg, uint16_t fg) {
+  canvas.fillRoundRect(r.x, r.y, r.w, r.h, 8, bg);
+  canvas.setTextColor(fg);
+  canvas.setTextDatum(textdatum_t::middle_center);
+  canvas.drawString(t, r.x + r.w / 2, r.y + r.h / 2 + 1);
+}
+
+static void renderStandby() {
+  int i = sbEdit;
+  drawBadge(8, 20, i + 1, C_BLUE, C_TEXT);
+  canvas.setFont(&fHdr.font);
+  canvas.setTextColor(C_TEXT);
+  canvas.setTextDatum(textdatum_t::middle_left);
+  canvas.drawString(deviceLabel(slots[i]), 38, 20);
+  canvas.setFont(&fLbl.font);
+  canvas.setTextColor(C_SUB);
+  canvas.setTextDatum(textdatum_t::middle_right);
+  canvas.drawString("STANDBY POWER", 312, 20);
+  canvas.setTextDatum(textdatum_t::middle_left);
+  canvas.drawString("added to the energy totals while the output is on", 8, 46);
+
+  const char *names[2] = {"AC ON", "DC ON"};
+  const Rect *mi[2] = {&SB_AC_MINUS, &SB_DC_MINUS}, *pl[2] = {&SB_AC_PLUS, &SB_DC_PLUS};
+  for (int k = 0; k < 2; k++) {
+    const Rect &m = *mi[k], &p = *pl[k];
+    canvas.fillRoundRect(6, m.y, 308, m.h, 8, C_CARD);
+    canvas.setFont(&fHdr.font);
+    canvas.setTextColor(C_TEXT);
+    canvas.setTextDatum(textdatum_t::middle_left);
+    canvas.drawString(names[k], 16, m.y + m.h / 2 + 1);
+    canvas.setFont(&fBtn.font);
+    drawSbButton(m, "-", C_OFF, C_TEXT);
+    drawSbButton(p, "+", C_OFF, C_TEXT);
+    canvas.setFont(&fVal.font);
+    canvas.setTextColor(C_TEXT);
+    canvas.setTextDatum(textdatum_t::middle_center);
+    String v = String(k == 0 ? sbAC[i] : sbDC[i]) + "W";
+    canvas.drawString(v, (m.x + m.w + p.x) / 2, m.y + m.h / 2 + 1);
+  }
+  canvas.setFont(&fHdr.font);
+  drawSbButton(SB_DEFAULT, "DEFAULT 10/5", C_OFF, C_TEXT);
+  drawSbButton(SB_DONE, "DONE", C_GREEN, C_BG);
+}
+
+// a press on the editor; repeat = called again while held
+static void standbyPress(int x, int y, bool repeat) {
+  Lock l;
+  int i = sbEdit;
+  if (i < 0) return;
+  uint8_t *v = nullptr;
+  int d = 0;
+  if (SB_AC_MINUS.hit(x, y)) v = &sbAC[i], d = -1;
+  else if (SB_AC_PLUS.hit(x, y)) v = &sbAC[i], d = 1;
+  else if (SB_DC_MINUS.hit(x, y)) v = &sbDC[i], d = -1;
+  else if (SB_DC_PLUS.hit(x, y)) v = &sbDC[i], d = 1;
+  if (v) {
+    int n = constrain((int)*v + d, 0, (int)SB_MAX);
+    if (n != *v) {
+      *v = n;
+      if (!repeat) sndTap();
+      requestRender();
+    }
+    return;
+  }
+  if (repeat) return;
+  if (SB_DEFAULT.hit(x, y)) {
+    sndTap();
+    sbAC[i] = SB_AC_DEFAULT;
+    sbDC[i] = SB_DC_DEFAULT;
+    requestRender();
+  } else if (SB_DONE.hit(x, y)) {
+    sndTap();
+    saveStandby(i);
+    Serial.printf("[ui] No.%d standby AC %d W, DC %d W\n", i + 1, sbAC[i], sbDC[i]);
+    sbEdit = -1;
+    requestRender();
+  }
+}
+
+// ---- rated capacity editor (CAP on a registered row): 5 digits, each with up/down ----
+static int capEdit = -1;        // slot being edited, -1 = closed
+static uint32_t capTmp = 0;     // value being edited (saved on DONE)
+static const int CAP_DIGITS = 5;
+static const int CD_W = 52, CD_GAP = 6, CD_X0 = (320 - (CAP_DIGITS * CD_W + (CAP_DIGITS - 1) * CD_GAP)) / 2;
+static const int CD_UP_Y = 40, CD_NUM_Y = 88, CD_DN_Y = 140, CD_BTN_H = 44, CD_NUM_H = 48;
+static const Rect CAP_MODEL = {6, 192, 150, 44}, CAP_DONE = {164, 192, 150, 44};
+static const uint32_t POW10[CAP_DIGITS] = {10000, 1000, 100, 10, 1};
+
+static void openCapEditor(int i) {
+  capEdit = i;
+  capTmp = capWh[i];
+}
+
+static void drawArrow(int cx, int cy, bool up, uint16_t col) {
+  if (up) canvas.fillTriangle(cx - 11, cy + 6, cx + 11, cy + 6, cx, cy - 7, col);
+  else canvas.fillTriangle(cx - 11, cy - 6, cx + 11, cy - 6, cx, cy + 7, col);
+}
+
+static void renderCapacity() {
+  int i = capEdit;
+  drawBadge(8, 18, i + 1, C_BLUE, C_TEXT);
+  canvas.setFont(&fHdr.font);
+  canvas.setTextColor(C_TEXT);
+  canvas.setTextDatum(textdatum_t::middle_left);
+  canvas.drawString(deviceLabel(slots[i]), 38, 18);
+  canvas.setFont(&fLbl.font);
+  canvas.setTextColor(C_SUB);
+  canvas.setTextDatum(textdatum_t::middle_right);
+  canvas.drawString("RATED CAPACITY  Wh", 312, 18);
+  bool lead = true;  // leading zeros are drawn dim
+  for (int d = 0; d < CAP_DIGITS; d++) {
+    int x = CD_X0 + d * (CD_W + CD_GAP), cx = x + CD_W / 2;
+    int v = (capTmp / POW10[d]) % 10;
+    lead = lead && v == 0 && d < CAP_DIGITS - 1;
+    canvas.fillRoundRect(x, CD_UP_Y, CD_W, CD_BTN_H, 8, C_OFF);
+    drawArrow(cx, CD_UP_Y + CD_BTN_H / 2, true, C_TEXT);
+    canvas.fillRoundRect(x, CD_NUM_Y, CD_W, CD_NUM_H, 8, C_CARD);
+    canvas.setFont(&fBtn.font);
+    canvas.setTextColor(lead ? C_LINE : C_TEXT);
+    canvas.setTextDatum(textdatum_t::middle_center);
+    canvas.drawString(String(v), cx, CD_NUM_Y + CD_NUM_H / 2 + 1);
+    canvas.fillRoundRect(x, CD_DN_Y, CD_W, CD_BTN_H, 8, C_OFF);
+    drawArrow(cx, CD_DN_Y + CD_BTN_H / 2, false, C_TEXT);
+  }
+  uint32_t def = capDefaultFor(slots[i].name);
+  canvas.setFont(&fHdr.font);
+  String m = def ? String("MODEL ") + def : String("CLEAR");
+  drawSbButton(CAP_MODEL, m.c_str(), C_OFF, C_TEXT);
+  drawSbButton(CAP_DONE, "DONE", C_GREEN, C_BG);
+}
+
+static void capacityPress(int x, int y, bool repeat) {
+  Lock l;
+  int i = capEdit;
+  if (i < 0) return;
+  for (int d = 0; d < CAP_DIGITS; d++) {
+    int dx = CD_X0 + d * (CD_W + CD_GAP);
+    if (x < dx - CD_GAP / 2 || x >= dx + CD_W + CD_GAP / 2) continue;
+    int dir = (y >= CD_UP_Y && y < CD_UP_Y + CD_BTN_H) ? 1 : (y >= CD_DN_Y && y < CD_DN_Y + CD_BTN_H) ? -1 : 0;
+    if (!dir) break;  // not on an arrow: may be MODEL / DONE below
+    int v = (capTmp / POW10[d]) % 10;
+    int n = (v + dir + 10) % 10;  // each digit wraps 9 -> 0 on its own
+    capTmp = capTmp - v * POW10[d] + n * POW10[d];
+    if (!repeat) sndTap();
+    requestRender();
+    return;
+  }
+  if (repeat) return;
+  if (CAP_MODEL.hit(x, y)) {
+    sndTap();
+    capTmp = capDefaultFor(slots[i].name);
+    requestRender();
+  } else if (CAP_DONE.hit(x, y)) {
+    sndTap();
+    if (capTmp != capWh[i]) {
+      capWh[i] = capTmp;
+      saveStandby(i);
+      links[i].energy.remValid = false;  // start the remaining meter again from the station's %
+      links[i].energy.saveNow = true;
+      Serial.printf("[ui] No.%d rated capacity %lu Wh\n", i + 1, (unsigned long)capTmp);
+    }
+    capEdit = -1;
+    requestRender();
+  }
+}
+
+static void render() {
+  Lock l;
+  canvas.fillScreen(C_BG);
+  if (listOpen && capEdit >= 0) renderCapacity();
+  else if (listOpen && sbEdit >= 0) renderStandby();
+  else if (listOpen) renderList();
+  else renderStatus();
+  canvas.pushSprite(0, 0);
+}
+
+// ---- sounds (CoreS3 speaker). SOUND_VOLUME 0 = silent ----
+static const uint8_t SOUND_VOLUME = 120;  // 0-255
+
+static void sndTap() {  // every tap: short high "pi"
+  M5.Speaker.tone(2093, 25, 0, true);
+}
+static void sndAC() {  // AC: rising "pi-po"
+  M5.Speaker.tone(1319, 60, 0, true);
+  M5.Speaker.tone(1760, 90, 0, false);
+}
+static void sndDC() {  // DC: lower, falling "po-pa"
+  M5.Speaker.tone(784, 70, 0, true);
+  M5.Speaker.tone(523, 120, 0, false);
+}
+static void sndError() {  // something didn't work: low "boo"
+  M5.Speaker.tone(330, 250, 0, true);
+}
+
+// ---- actions ----
+static void setScreen(bool on) {
+  screenOn = on;
+  M5.Display.setBrightness(on ? 160 : 0);
+  if (on) requestRender();
+}
+
+static void toggle(bool ac) {
+  Lock l;
+  if (!activeLive()) {
+    flash = "NOT CONNECTED";
+    flashUntil = millis() + 3000;
+    sndError();
+    requestRender();
+    return;
+  }
+  Link &L = *A();
+  int &on = ac ? L.status.acOn : L.status.dcOn;
+  volatile bool &busy = ac ? L.busyAC : L.busyDC;
+  if (busy || on < 0) {  // previous switch still being sent, or state unknown yet
+    Serial.printf("[touch] %s ignored (%s)\n", ac ? "AC" : "DC", busy ? "busy" : "state unknown");
+    sndTap();
+    showFlash(busy ? "SENDING..." : "READING...");
+    return;
+  }
+  if (ac) sndAC();
+  else sndDC();
+  int was = on, target = was ? 0 : 1;
+  on = target;  // flip now; the Bluetooth task sends it and reverts on failure
+  busy = true;
+  send(Cmd::Toggle, activeSlot, ac ? REG_AC : REG_DC, target, was);
+  requestRender();
+}
+
+static void cancelDcHold(bool hint) {
+  if (!dcHolding) return;
+  dcHolding = false;
+  if (hint) showFlash("HOLD 5S: DC OFF");
+  requestRender();
+}
+
+// Drives the hold-to-turn-off countdown for DC. Called every loop.
+static void updateDcHold() {
+  if (!dcHolding) return;
+  if (S().dcOn != 1 || !activeLive()) {  // changed elsewhere / link lost
+    cancelDcHold(false);
+    return;
+  }
+  if (!(touch.isDown() && T_DC.hit(touch.x(), touch.y()))) {
+    sndTap();
+    cancelDcHold(true);  // let go too early
+    return;
+  }
+  if (millis() - dcHoldStart >= DC_OFF_HOLD_MS) {
+    dcHolding = false;
+    toggle(false);  // DC off
+    return;
+  }
+  static uint32_t lastFrame = 0;
+  if (millis() - lastFrame > 100) {  // animate the countdown
+    lastFrame = millis();
+    requestRender();
+  }
+}
+
+// Main screen: switch to the next registered station (ascending, wraps 4 -> 1).
+// All registered stations stay connected, so this only changes what is shown.
+static void switchToNextStation() {
+  Lock l;
+  if (registeredCount() < 2) return;
+  sndTap();
+  cancelDcHold(false);
+  activeSlot = nextSlot(activeSlot);
+  saveSlots();
+  Serial.printf("[ui] show No.%d %s\n", activeSlot + 1, slots[activeSlot].addr.c_str());
+  requestRender();
+}
+
+static void openList() {
+  sndTap();
+  Serial.println("[ui] station list");
+  listScroll = 0;
+  sbEdit = -1;
+  capEdit = -1;
+  delConfirm = -1;
+  listPage = registeredCount() ? PAGE_REG : PAGE_NEAR;
+  listOpen = true;
+  requestRender();
+  send(Cmd::OpenList);
+}
+
+// Station list: a tap (release without dragging) at x, y.
+static void showPage(ListPage pg) {
+  listPage = pg;
+  listScroll = 0;
+  delConfirm = -1;
+  flash = nullptr;
+  requestRender();
+}
+
+static void listTap(int x, int y) {
+  Lock l;
+  if (listPage == PAGE_NEAR) {
+    if (R_DONE.hit(x, y)) {  // BACK
+      sndTap();
+      showPage(PAGE_REG);
+      return;
+    }
+    if (x >= LIST_X && y >= LIST_TOP && y < LIST_BOT) {
+      int i = (y - LIST_TOP + listScroll) / LIST_ROW;
+      if (i < 0 || i >= (int)found.size()) return;
+      int already = slotOf(found[i].addr);
+      int r = already >= 0 ? already : registerDevice(found[i]);
+      static char msg[24];
+      if (r < 0) sndError();
+      else sndTap();
+      if (already >= 0) snprintf(msg, sizeof(msg), "ALREADY No.%d", already + 1);
+      else if (r < 0) snprintf(msg, sizeof(msg), "ALL 4 USED: DELETE ONE");
+      else snprintf(msg, sizeof(msg), "ADDED AS No.%d", r + 1);
+      if (r >= 0 && already < 0) Serial.printf("[ui] registered %s as No.%d\n", found[i].addr.c_str(), r + 1);
+      flash = msg;
+      flashUntil = millis() + 3000;
+      requestRender();
+    }
+    return;
+  }
+
+  // registered page
+  if (R_DONE.hit(x, y)) {
+    if (registeredCount() == 0) {
+      flash = "ADD A STATION FIRST";
+      flashUntil = millis() + 3000;
+      sndError();
+    } else {
+      sndTap();
+      delConfirm = -1;
+      listOpen = false;
+      send(Cmd::CloseList);
+    }
+    requestRender();
+    return;
+  }
+  if (R_ADD.hit(x, y)) {
+    if (registeredCount() >= MAX_SLOTS) {
+      flash = "ALL 4 USED: DELETE ONE";
+      flashUntil = millis() + 3000;
+      sndError();
+      requestRender();
+      return;
+    }
+    sndTap();
+    showPage(PAGE_NEAR);
+    return;
+  }
+  if (x >= REG_X && x < REG_X + REG_W && y >= REG_TOP && y < REG_TOP + MAX_SLOTS * REG_ROW) {
+    int i = (y - REG_TOP) / REG_ROW;
+    if (!slots[i].valid()) {  // empty row: go and pick a station
+      sndTap();
+      showPage(PAGE_NEAR);
+      return;
+    }
+    sndTap();
+    if (x >= DEL_X - 3) {
+      if (delConfirm == i && millis() < delConfirmUntil) {
+        Serial.printf("[ui] delete No.%d\n", i + 1);
+        deleteSlot(i);
+        delConfirm = -1;
+        flash = "DELETED";
+      } else {
+        delConfirm = i;  // ask for a second tap
+        delConfirmUntil = millis() + 3000;
+        flash = "TAP OK? TO DELETE";
+      }
+      flashUntil = millis() + 3000;
+    } else if (x >= SET_X - 3) {
+      delConfirm = -1;
+      sbEdit = i;  // standby watts editor
+    } else if (x >= CAP_X - 3) {
+      delConfirm = -1;
+      openCapEditor(i);  // rated capacity editor
+    } else {
+      activeSlot = i;  // shown on the main screen after DONE
+      saveSlots();
+    }
+    requestRender();
+  }
+}
+
+// ---- touch controller (FT6336U on the CoreS3) ----
+// The chip is left at the library's own settings. (Forcing it into active /
+// polling mode every 10 s was tried against missed first presses, whose real
+// cause was the hit area; it is the prime suspect for the touch freezes.)
+static const uint8_t FT_ADDR = 0x38;
+static void touchKeepAwake() {  // re-run the library's own touch setup
+  auto *t = M5.Display.touch();
+  if (t) t->init();
+}
+
+static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-07l (register dump: D key or hold the % area 3 s)";
+
+static void startDump() {
+  if (activeSlot < 0 || !activeLive()) {
+    Serial.println("[dump] the station on screen is not connected");
+    sndError();
+    showFlash("NOT CONNECTED");
+    return;
+  }
+  Serial.printf("[dump] starting for No.%d, keep hands off the buttons (a press stops it)\n", activeSlot + 1);
+  sndTap();
+  showFlash("READING ALL REGS");
+  send(Cmd::Dump, activeSlot);
+}
+
+// Hard reset of the touch chip (its reset line is P0_0 of the AW9523 IO
+// expander on the CoreS3), then the settings above again.
+static const uint8_t AW9523_ADDR = 0x58;
+static void touchReset(const char *why) {
+  uint8_t out = 0;
+  // only touch bit 0 of the expander's port 0; if its current value can't be
+  // read, leave it alone (writing a wrong value would hit other lines on that port)
+  if (!M5.In_I2C.readRegister(AW9523_ADDR, 0x02, &out, 1, 400000)) {
+    Serial.printf("[touch] reset skipped (%s): IO expander not readable\n", why);
+    touchKeepAwake();
+    return;
+  }
+  Serial.printf("[touch] resetting the touch chip (%s), port0=0x%02x\n", why, out);
+  M5.In_I2C.writeRegister8(AW9523_ADDR, 0x02, out & ~0x01, 400000);  // TP_RST low
+  delay(20);
+  M5.In_I2C.writeRegister8(AW9523_ADDR, 0x02, out | 0x01, 400000);   // release
+  delay(300);
+  touchKeepAwake();
+}
+
+// Every 10 s: check that the touch chip still answers, re-apply its settings.
+static void touchHealth() {
+  static uint8_t silent = 0;
+  uint8_t id = 0;
+  if (!M5.In_I2C.readRegister(FT_ADDR, 0xA8, &id, 1, 400000)) {  // vendor id
+    Serial.println("[touch] chip did not answer");
+    if (++silent >= 2) {
+      silent = 0;
+      touchReset("chip not answering");
+    }
+    return;
+  }
+  silent = 0;
+}
+
+static bool waitForNoTouch = false;  // after a touch reset: ignore input until the glass is clear
+
+static void handleInput() {
+  int16_t tx, ty, rx, ry;
+  bool moved;
+  touch.update();
+  if (waitForNoTouch) {  // drop everything the (possibly phantom) press produces
+    if (!M5.Touch.getDetail().isPressed()) waitForNoTouch = false;
+    touch.reset();
+  }
+  bool tapped = touch.takeTap(tx, ty);
+  bool released = touch.takeRelease(rx, ry, moved);
+  static bool swallowRelease = false;  // the touch that woke the screen does nothing else
+  bool onList = listOpen;
+
+  if (M5.BtnPWR.wasClicked()) {  // power button: screen on/off
+    sndTap();
+    const auto &d = M5.Touch.getDetail();
+    Serial.printf("[touch] PWR: screen %s, touch count %d, pressed %d, ui down %d\n", screenOn ? "off" : "on",
+                  (int)M5.Touch.getCount(), (int)d.isPressed(), (int)touch.isDown());
+    setScreen(!screenOn);
+    if (screenOn) {  // turning the screen on also restarts touch handling
+      touch.reset();
+      touchKeepAwake();  // re-run the touch setup on every screen-on (software only)
+      swallowRelease = false;
+      cancelDcHold(false);
+    }
+    return;
+  }
+  // a touch that never ends (stuck controller / something lying on the glass)
+  // would block every tap: forget it after 20 s
+  if (touch.isDown() && touch.heldMs() > 20000) {
+    Serial.println("[touch] stuck pressed for 20 s, resetting touch");
+    touch.reset();
+    touchReset("stuck press");
+    waitForNoTouch = true;  // a phantom press must not turn into a tap
+    cancelDcHold(false);
+    return;
+  }
+  if (!screenOn && tapped) {  // first tap only wakes the screen
+    sndTap();
+    setScreen(true);
+    swallowRelease = true;
+    return;
+  }
+  if (released && swallowRelease) {
+    swallowRelease = false;
+    return;
+  }
+
+  if (onList && (sbEdit >= 0 || capEdit >= 0)) {  // editors: act on press, repeat while held
+    static uint32_t nextRepeat = 0;
+    bool cap = capEdit >= 0;
+    if (tapped) {
+      if (cap) capacityPress(tx, ty, false);
+      else standbyPress(tx, ty, false);
+      nextRepeat = millis() + 500;
+    } else if (touch.isDown() && !touch.dragging() && due(nextRepeat)) {
+      if (cap) capacityPress(touch.x(), touch.y(), true);
+      else standbyPress(touch.x(), touch.y(), true);
+      nextRepeat = millis() + (cap ? 250 : 120);
+    }
+    return;
+  }
+  if (onList) {
+    // drag the nearby list; act on taps when the finger lifts
+    static int scrollAtPress = 0;
+    static bool pressInList = false;
+    if (tapped) {
+      pressInList = listPage == PAGE_NEAR && ty >= LIST_TOP;
+      scrollAtPress = listScroll;
+    }
+    if (pressInList && touch.dragging()) {
+      int sc = constrain(scrollAtPress - (touch.y() - touch.startY()), 0, listMaxScroll());
+      if (sc != listScroll) {
+        listScroll = sc;
+        requestRender();
+      }
+    }
+    if (released && !moved) listTap(rx, ry);
+    return;
+  }
+
+  // main screen. The header acts on release (tap) or after a 2 s hold (list).
+  static bool headPress = false, headHoldFired = false;
+  static bool socPress = false, socHoldFired = false;
+  if (tapped) {
+    socPress = ty >= 40 && ty < 166;  // big % / watts area
+    socHoldFired = false;
+    Serial.printf("[touch] %d,%d at %lu ms\n", tx, ty, (unsigned long)millis());
+    headPress = R_HEAD.hit(tx, ty);
+    headHoldFired = false;
+    if (T_ENERGY.hit(tx, ty) && !headPress) {
+      sndTap();
+      energyMode = (energyMode + 1) % EM_COUNT;  // 1H -> TOTAL -> REMAIN
+      saveEnergyMode();
+      requestRender();
+    } else if (T_AC.hit(tx, ty)) {
+      toggle(true);
+    } else if (T_DC.hit(tx, ty)) {
+      if (S().dcOn == 1 && activeLive() && !A()->busyDC) {
+        sndTap();
+        dcHolding = true;  // DC off needs a 5 s hold
+        dcHoldStart = millis();
+        requestRender();
+      } else {
+        toggle(false);  // DC on
+      }
+    }
+  }
+  if (headPress && !headHoldFired && touch.isDown() && touch.heldMs() >= HEAD_HOLD_MS) {
+    headHoldFired = true;
+    openList();
+  }
+  if (socPress && !socHoldFired && touch.isDown() && !touch.dragging() && touch.heldMs() >= 3000) {
+    socHoldFired = true;
+    startDump();
+  }
+  if (released) {
+    socPress = false;
+    if (headPress && !headHoldFired && !moved) switchToNextStation();
+    headPress = false;
+  }
+  updateDcHold();
+}
+
+void setup() {
+  auto cfg = M5.config();
+  cfg.serial_baudrate = 115200;
+  M5.begin(cfg);
+  Serial.println(FW_VERSION);
+  {
+    static const char *why[] = {"unknown", "power on", "reset pin", "software", "crash", "int watchdog",
+                                "task watchdog", "watchdog", "deep sleep", "brownout", "sdio"};
+    int r = (int)esp_reset_reason();
+    Serial.printf("[sys] boot, reset reason: %s\n", (r >= 0 && r <= 10) ? why[r] : "?");
+  }
+  // UI watchdog: if loop() stops for 20 s (a hang), the chip reboots by itself
+  esp_task_wdt_init(20, true);
+  esp_task_wdt_add(nullptr);
+  // The CoreS3 panel is landscape (320x240) at its default rotation 0.
+  // Make sure we end up landscape whatever the library default is.
+  if (M5.Display.width() < M5.Display.height()) M5.Display.setRotation(M5.Display.getRotation() ^ 1);
+  M5.Speaker.setVolume(SOUND_VOLUME);
+  M5.Display.setBrightness(0);
+  dataLock = xSemaphoreCreateRecursiveMutex();
+  loadSlots();
+  loadStandby();
+  loadEnergyMode();
+  for (int i = 0; i < MAX_SLOTS; i++)  // first run of this version: rated capacity from the model
+    if (capWh[i] == UINT32_MAX) {
+      capWh[i] = capDefaultFor(slots[i].name);
+      saveStandby(i);
+    }
+
+  C_BG = M5.Display.color565(16, 20, 24);
+  C_CARD = M5.Display.color565(30, 36, 44);
+  C_LINE = M5.Display.color565(48, 56, 66);
+  C_TEXT = M5.Display.color565(232, 237, 242);
+  C_SUB = M5.Display.color565(138, 150, 163);
+  C_GREEN = M5.Display.color565(60, 207, 122);
+  C_AMBER = M5.Display.color565(242, 179, 61);
+  C_RED = M5.Display.color565(239, 91, 91);
+  C_BLUE = M5.Display.color565(40, 100, 170);
+  C_OFF = M5.Display.color565(58, 66, 78);
+  canvas.setPsram(true);
+  canvas.setColorDepth(16);
+  canvas.createSprite(SCR_W, SCR_H);
+  loadFonts();
+  readBoardBattery();
+  render();
+  setScreen(true);
+
+  uint32_t t0 = millis();
+  while (!Serial && millis() - t0 < 1500) delay(10);
+  Serial.println("\nBLUETTI controller (M5Stack CoreS3)");
+  Serial.printf("[power] battery %d%%%s\n", boardBat, boardCharging ? " (charging)" : "");
+  for (int i = 0; i < MAX_SLOTS; i++)
+    if (slots[i].valid())
+      Serial.printf("No.%d %s (%s)%s\n", i + 1, slots[i].addr.c_str(), slots[i].name.c_str(), i == activeSlot ? " *" : "");
+
+  for (int i = 0; i < MAX_SLOTS; i++) links[i].rx = xQueueCreate(8, sizeof(Chunk));
+  advQueue = xQueueCreate(32, sizeof(Advert));
+  cmdQueue = xQueueCreate(8, sizeof(Cmd));
+  NimBLEDevice::init("");
+  NimBLEDevice::setMTU(517);
+  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+  NimBLEScan *scan = NimBLEDevice::getScan();
+  scan->setAdvertisedDeviceCallbacks(&scanCB, true);
+  scan->setMaxResults(0);
+  scan->setActiveScan(true);
+  scan->setInterval(100);
+  scan->setWindow(99);
+  xTaskCreatePinnedToCore(bleTask, "ble", 16 * 1024, nullptr, 1, nullptr, 0);
+}
+
+// Serial debug: 'F' forgets all registered stations and reboots, 'T' shows sample data.
+static void handleSerial() {
+  while (Serial.available()) {
+    int c = Serial.read();
+    if (c == 'F') {
+      forgetAllSlots();
+      Serial.println("forgot all registered stations, rebooting");
+      Serial.flush();
+      ESP.restart();
+    }
+    if (c == 'D' || c == 'd') startDump();  // survey all registers of the station on screen
+    if (c == 'V' || c == 'v') Serial.println(FW_VERSION);
+    if (c == 'T' && A()) {
+      Lock l;
+      Status &st = S();
+      st.valid = true;
+      st.model = "AORA300";
+      st.soc = 87;
+      st.acIn = 0;
+      st.dcIn = 212;
+      st.acOut = 145;
+      st.dcOut = 12;
+      st.acOn = 1;
+      st.dcOn = 0;
+      A()->conn = "CONNECTED";
+      requestRender();
+    }
+  }
+}
+
+static uint32_t lastFrame = 0;
+
+void loop() {
+  static uint32_t lastLoop = 0, lastSys = 0;
+  uint32_t now = millis();
+  esp_task_wdt_reset();
+  if (bleBeat && now - bleBeat > BLE_HANG_MS) {  // BLE task stuck: start over
+    Serial.printf("[sys] BLE task stuck for %lu s, rebooting\n", (unsigned long)((now - bleBeat) / 1000));
+    Serial.flush();
+    ESP.restart();
+  }
+  if (now - lastSys > 600000) {  // every 10 min: memory health, to catch leaks
+    lastSys = now;
+    Serial.printf("[sys] up %lu min, heap %u free (min %u, largest %u)\n", (unsigned long)(now / 60000),
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+  }
+  static uint32_t lastTouchCheck = 0;
+  if (now - lastTouchCheck > 10000) {
+    lastTouchCheck = now;
+    touchHealth();
+  }
+  if (lastLoop && now - lastLoop > 80) Serial.printf("[ui] loop stalled %lu ms\n", (unsigned long)(now - lastLoop));
+  lastLoop = now;
+  M5.update();
+  handleSerial();
+  handleInput();
+  if (readBoardBattery()) requestRender();
+  if (errorSoundPending) {  // a switch the station didn't accept
+    errorSoundPending = false;
+    sndError();
+  }
+  if (flash && millis() > flashUntil) {  // the header message expires on its own
+    Lock l;
+    flash = nullptr;
+    requestRender();
+  }
+  if (needRender && screenOn && millis() - lastFrame > 30) {
+    needRender = false;
+    lastFrame = millis();
+    render();
+  }
+  delay(5);
+}
