@@ -1218,7 +1218,7 @@ struct SmoothFont {
     font.loadFont(&data);
   }
 };
-static SmoothFont fSoc, fPct, fVal, fBtn, fHdr, fLbl, fClk;
+static SmoothFont fSoc, fPct, fVal, fBtn, fHdr, fLbl, fClk, fName;
 
 static uint16_t C_BG, C_CARD, C_LINE, C_TEXT, C_SUB, C_GREEN, C_AMBER, C_RED, C_BLUE, C_OFF, C_SKY, C_VIOLET;
 
@@ -1339,6 +1339,7 @@ static void loadFonts() {
   fHdr.load(PF_HDR);
   fLbl.load(PF_LBL);
   fClk.load(PF_CLK);
+  fName.load(PF_NAME);
 }
 
 // ---- CoreS3's own battery (AXP2101 via M5Unified) ----
@@ -2108,10 +2109,33 @@ static void capacityPress(int x, int y, bool repeat) {
   }
 }
 
+// Firmware version: shown on the splash and in the serial log
+#define FW_VER "2026-12-09h"
+
+// ---- splash: shown for a moment at power-on and whenever the screen wakes ----
+static const uint32_t SPLASH_MS = 1800;
+static uint32_t splashUntil = 0;
+
+static void renderSplash() {
+  canvas.setTextDatum(textdatum_t::middle_center);
+  canvas.setFont(&fBtn.font);
+  canvas.setTextColor(C_SUB);
+  canvas.drawString("Produced", SCR_W / 2, 62);
+  canvas.setFont(&fHdr.font);
+  canvas.drawString("By", SCR_W / 2, 104);
+  canvas.setFont(&fName.font);
+  canvas.setTextColor(C_TEXT);
+  canvas.drawString("のんちゃん", SCR_W / 2, 156);
+  canvas.setFont(&fLbl.font);
+  canvas.setTextColor(C_SUB);
+  canvas.drawString("fw " FW_VER, SCR_W / 2, 214);
+}
+
 static void render() {
   Lock l;
   canvas.fillScreen(C_BG);
-  if (listOpen && capEdit >= 0) renderCapacity();
+  if (splashUntil && (int32_t)(splashUntil - millis()) > 0) renderSplash();
+  else if (listOpen && capEdit >= 0) renderCapacity();
   else if (listOpen && sbEdit >= 0) renderStandby();
   else if (listOpen) renderList();
   else renderStatus();
@@ -2221,6 +2245,7 @@ static void lightLoop() {
 // ---- actions ----
 static void setScreen(bool on) {
   screenOn = on;
+  if (on) splashUntil = millis() + SPLASH_MS;  // "Produced By のんちゃん" first
   if (on) brightNow = brightTarget();  // wake straight to the right level
   applyBrightness();
   if (on) requestRender();
@@ -2709,7 +2734,7 @@ static void touchKeepAwake() {  // re-run the library's own touch setup
   if (t) t->init();
 }
 
-static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-09f (register dump: D key or hold the % area 3 s)";
+static const char *FW_VERSION = "BLUETTI CoreS3 fw " FW_VER " (register dump: D key or hold the % area 3 s)";
 
 static void startDump() {
   if (activeSlot < 0 || !activeLive()) {
@@ -2796,6 +2821,10 @@ static void handleInput() {
     touchReset("stuck press");
     waitForNoTouch = true;  // a phantom press must not turn into a tap
     cancelDcHold(false);
+    return;
+  }
+  if (screenOn && splashUntil && (tapped || released)) {  // taps during the splash do nothing
+    swallowRelease = false;
     return;
   }
   if (!screenOn && tapped) {  // first tap only wakes the screen
@@ -4432,6 +4461,10 @@ void loop() {
   if (readBoardBattery()) requestRender();
   lightLoop();
   timeDiagLoop();
+  if (splashUntil && (int32_t)(splashUntil - millis()) <= 0) {  // splash over: show the real screen
+    splashUntil = 0;
+    requestRender();
+  }
   if (energyMode == EM_CLOCK) {  // the clock panel: redraw when the minute turns
     static int lastMin = -1;
     time_t now = time(nullptr);
