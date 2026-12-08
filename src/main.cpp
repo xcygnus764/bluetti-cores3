@@ -91,6 +91,13 @@ struct Status {
   int soc = -1;
   int acIn = -1, dcIn = -1, acOut = -1, dcOut = -1;
   int acOn = -1, dcOn = -1;  // 1 on, 0 off, -1 unknown
+  // the station's own battery figures (registers 100-105, names from the BLUETTI app):
+  int packV100 = -1;   // 100 pack voltage, 0.01 V (AORA300 3S 314 Ah: 9.93 V, AORA10 2S: 6.68 V)
+  int packI = -1;      // 101 pack current, 0.1 A (800 W charge on AORA300: 74.4 A)
+  int chgState = -1;   // 103 0 idle / 1 charging / 2 discharging (to be confirmed)
+  int minFull = -1;    // 104 minutes until full, the station's own estimate
+  int minEmpty = -1;   // 105 minutes until empty, the station's own estimate
+  int packSoc = -1;    // 6005 the battery pack's (BMS) own %, read once a minute
 };
 static const char *flash = nullptr;              // short error shown in the header
 static volatile bool errorSoundPending = false;  // set by the Bluetooth task, played by the UI
@@ -417,6 +424,7 @@ struct Link {
   bool encrypted = false, challengeSeen = false, sessionHasData = false;
   Bytes plainBuf;
   uint32_t nextPoll = 0, fastUntil = 0, retryAt = 0;
+  uint32_t packReadAt = 0;  // last read of the pack block (6000-)
   int failedPolls = 0;
   Status status;
   const char *conn = "SEARCHING";
@@ -675,6 +683,13 @@ static void poll(Link &L) {
   bool okB = !skip && !aborted && readRegisters(L, 140, 8, b);  // DC out, AC out, DC in, AC in
   aborted = aborted || cmdWaiting();
   bool okC = !skip && !aborted && readRegisters(L, REG_AC, 2, c);  // AC / DC output switches
+  aborted = aborted || cmdWaiting();
+  Bytes d;  // the battery pack's own %: once a minute is plenty
+  bool okD = false;
+  if (!skip && !aborted && okA && (!L.packReadAt || millis() - L.packReadAt > 60000)) {
+    L.packReadAt = millis();
+    okD = readRegisters(L, 6005, 1, d);
+  }
 
   {
     Lock l;
@@ -683,6 +698,12 @@ static void poll(Link &L) {
       String m = swapString(a, (110 - 100) * 2, 12);
       if (m.length()) st.model = m;
       st.soc = u16(a, 100, 102);
+      st.packV100 = u16(a, 100, 100);
+      st.packI = (int16_t)u16(a, 100, 101);
+      st.chgState = u16(a, 100, 103);
+      st.minFull = u16(a, 100, 104);
+      st.minEmpty = u16(a, 100, 105);
+      if (okD) st.packSoc = u16(d, 6005, 6005);
       Energy &E = L.energy;
       if (st.soc >= 100 && E.lastSoc >= 0 && E.lastSoc < 100) {  // just reached full: start over
         Serial.printf("[energy No.%d] 100%%: totals reset (in %.0f Wh, out %.0f Wh)\n",
@@ -1181,7 +1202,7 @@ struct SmoothFont {
 };
 static SmoothFont fSoc, fPct, fVal, fBtn, fHdr, fLbl, fClk;
 
-static uint16_t C_BG, C_CARD, C_LINE, C_TEXT, C_SUB, C_GREEN, C_AMBER, C_RED, C_BLUE, C_OFF, C_SKY;
+static uint16_t C_BG, C_CARD, C_LINE, C_TEXT, C_SUB, C_GREEN, C_AMBER, C_RED, C_BLUE, C_OFF, C_SKY, C_VIOLET;
 
 struct Rect {
   int x, y, w, h;
@@ -1427,7 +1448,7 @@ static uint32_t dcHoldLeft() {
 }
 
 // Energy panel right of the charge. A tap cycles 1H -> TOTAL -> REMAIN (remembered).
-enum EnergyMode : uint8_t { EM_HOUR, EM_TOTAL, EM_REMAIN, EM_TIME, EM_CLOCK, EM_COUNT };
+enum EnergyMode : uint8_t { EM_HOUR, EM_TOTAL, EM_REMAIN, EM_TIME, EM_CLOCK, EM_BATT, EM_COUNT };
 static uint8_t energyMode = EM_HOUR;
 
 static void saveEnergyMode() {
@@ -1466,6 +1487,7 @@ static String clockText(const char *fmt = "%Y-%m-%d %H:%M");
 // Returns false while there is not enough to go on.
 struct TimeLeft {
   bool ok = false, charging = false, idle = false;
+  bool station = false;  // taken from the station's own estimate (registers 103-105)
   float hours = 0;   // to empty, or to full while charging
   float netW = 0;    // average out - in over the last hour (W)
 };
@@ -1474,6 +1496,22 @@ static TimeLeft timeLeft(int i) {
   if (i < 0 || i >= MAX_SLOTS) return t;
   Link &L = links[i];
   if (!L.status.valid) return t;
+  // First choice: the station's own estimate. Register 103 says whether it is
+  // charging (1), discharging (2) or idle (0); 104 is minutes to full and
+  // 105 minutes to empty. They follow the load within a minute and need no
+  // rated capacity. (Checked on AORA300 / AORA10: 800 W charge -> 84 min,
+  // 316 W load -> 342 min, 63 W -> ~1750 min, idle -> ~25000 min.)
+  const Status &st = L.status;
+  int stMin = st.chgState == 1 ? st.minFull : st.minEmpty;
+  if (st.chgState >= 0 && st.chgState <= 2 && stMin > 0 && stMin < 65535) {
+    t.ok = t.station = true;
+    t.charging = st.chgState == 1;
+    t.idle = st.chgState == 0;
+    t.hours = stMin / 60.0f;
+    t.netW = (float)(max(0, st.acOut) + max(0, st.dcOut) - max(0, st.acIn) - max(0, st.dcIn));
+    return t;
+  }
+  // Otherwise our own figure from the last hour's average.
   uint32_t now = millis();
   int mins = L.energy.hourMins(now);
   if (mins < 5) return t;  // just connected: wait for 5 minutes of data
@@ -1509,11 +1547,31 @@ static String hmSpeech(float h) {  // 6.33 -> "6 時間 20 分"
   return String(m / 60) + " 時間" + (m % 60 ? " " + String(m % 60) + " 分" : String(""));
 }
 
+// Test: every minute, print the station's own time estimates (registers
+// 104 / 105) next to ours, to see how they behave under different loads.
+static void timeDiagLoop() {
+  static uint32_t last = 0;
+  if (millis() - last < 300000) return;  // every 5 minutes
+  last = millis();
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    Lock l;
+    Link &L = links[i];
+    if (!L.status.valid) continue;
+    const Status &st = L.status;
+    TimeLeft t = timeLeft(i);
+    int w = max(0, st.acOut) + max(0, st.dcOut) - max(0, st.acIn) - max(0, st.dcIn);
+    Serial.printf("[time No.%d] station: state %d, full %d min, empty %d min | %.2f V, %.1f A, %d%%, net %d W | ours: %s %s\n",
+                  i + 1, st.chgState, st.minFull, st.minEmpty, st.packV100 / 100.0f, st.packI / 10.0f, st.soc, w,
+                  !t.ok ? "--" : t.idle ? "idle" : t.charging ? "to full" : "left",
+                  t.ok && !t.idle ? (hmText(t.hours) + " (" + String((int)(t.hours * 60 + 0.5f)) + " min)").c_str() : "");
+  }
+}
+
 static void drawEnergy(int x) {
   const int Y = 38, H = 62, R = 314;
   Link *L = A();
   uint32_t now = millis();
-  uint16_t frame = energyMode == EM_TOTAL ? C_AMBER : energyMode == EM_REMAIN ? C_GREEN : energyMode == EM_TIME ? C_SKY : 0;
+  uint16_t frame = energyMode == EM_TOTAL ? C_AMBER : energyMode == EM_REMAIN ? C_GREEN : energyMode == EM_TIME ? C_SKY : energyMode == EM_BATT ? C_VIOLET : 0;
   uint16_t lblCol = frame ? frame : C_SUB;
   canvas.fillRoundRect(x, Y, R - x, H, 10, C_CARD);
   if (energyMode == EM_CLOCK) {  // just the time, as large as fits
@@ -1535,16 +1593,35 @@ static void drawEnergy(int x) {
   String num[2] = {"--", "--"};
   const char *unit[2] = {"Wh", "Wh"};
   bool bright[2] = {false, false};
-  if (energyMode == EM_TIME) {
+  if (energyMode == EM_BATT) {
+    // the battery itself (registers 100 / 101): voltage, and V x A = watts
+    // going into or out of the cells (the difference to IN / OUT is the
+    // inverter's loss)
+    label[0] = "BATT";
+    unit[0] = "V";
+    unit[1] = "W";
+    const Status *st = L ? &L->status : nullptr;
+    bool chg = st && st->chgState == 1;
+    label[1] = chg ? "CELL IN" : "CELL OUT";
+    if (st && st->valid && st->packV100 >= 0 && st->packI >= 0) {
+      float v = st->packV100 / 100.0f, a = st->packI / 10.0f;
+      char b[16];
+      snprintf(b, sizeof b, "%.2f", v);
+      num[0] = b;
+      num[1] = String((int)(v * a + 0.5f));
+      bright[0] = true;
+      bright[1] = st->chgState != 0;
+    }
+  } else if (energyMode == EM_TIME) {
     // time left at the pace of the last hour; average net W below
     TimeLeft t = timeLeft(activeSlot);
     uint32_t cap = activeSlot >= 0 ? capWh[activeSlot] : 0;
-    label[0] = cap == 0 ? "SET CAP" : t.charging ? "TO FULL" : "TIME LEFT";
-    label[1] = t.charging ? "AVG IN" : "AVG OUT";
+    label[0] = !t.ok && cap == 0 ? "SET CAP" : t.charging ? "TO FULL" : "TIME LEFT";
+    label[1] = t.station ? (t.charging ? "IN NOW" : "OUT NOW") : t.charging ? "AVG IN" : "AVG OUT";
     unit[0] = "h";
     unit[1] = "W";
     if (t.ok) {
-      num[0] = t.idle ? String("--") : hmText(t.hours);
+      num[0] = t.idle && !t.station ? String("--") : hmText(t.hours);
       num[1] = String((int)(fabsf(t.netW) + 0.5f));
       bright[0] = !t.idle;
       bright[1] = true;
@@ -2605,7 +2682,7 @@ static void touchKeepAwake() {  // re-run the library's own touch setup
   if (t) t->init();
 }
 
-static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-08m (register dump: D key or hold the % area 3 s)";
+static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-09c (register dump: D key or hold the % area 3 s)";
 
 static void startDump() {
   if (activeSlot < 0 || !activeLive()) {
@@ -2749,7 +2826,7 @@ static void handleInput() {
     headHoldFired = false;
     if (T_ENERGY.hit(tx, ty) && !headPress) {
       sndTap();
-      energyMode = (energyMode + 1) % EM_COUNT;  // 1H -> TOTAL -> REMAIN -> TIME -> CLOCK
+      energyMode = (energyMode + 1) % EM_COUNT;  // 1H -> TOTAL -> REMAIN -> TIME -> CLOCK -> BATT
       saveEnergyMode();
       requestRender();
     } else if (T_AC.hit(tx, ty)) {
@@ -3138,11 +3215,15 @@ static void sdLogTick() {
       if (L.st != Link::Live || !L.status.valid) continue;
       const Status &st = L.status;
       const Energy &E = L.energy;
-      char b[200];
-      snprintf(b, sizeof b, "%s,%lu,%d,%s,%s,%d,%d,%d,%d,%d,%d,%d,%.0f,%.1f\n", t.c_str(),
+      char b[260];
+      // columns after calc_pct come from the station's battery registers (100-105, 6005)
+      float v = st.packV100 >= 0 ? st.packV100 / 100.0f : -1, a = st.packI >= 0 ? st.packI / 10.0f : -1;
+      int bw = (v >= 0 && a >= 0) ? (int)(v * a + 0.5f) : -1;
+      snprintf(b, sizeof b, "%s,%lu,%d,%s,%s,%d,%d,%d,%d,%d,%d,%d,%.0f,%.1f,%.2f,%.1f,%d,%d,%d,%d,%d\n", t.c_str(),
                (unsigned long)(millis() / 60000), i + 1, deviceLabel(slots[i]).c_str(), slots[i].addr.c_str(), st.soc,
                st.acIn, st.acOut, st.dcIn, st.dcOut, st.acOn, st.dcOn, E.remValid ? E.remWh : -1.0f,
-               (E.remValid && capWh[i]) ? E.remWh * 100.0f / capWh[i] : -1.0f);
+               (E.remValid && capWh[i]) ? E.remWh * 100.0f / capWh[i] : -1.0f, v, a, bw, st.chgState, st.minFull,
+               st.minEmpty, st.packSoc);
       lines += b;
     }
   }
@@ -3155,7 +3236,8 @@ static void sdLogTick() {
     return;
   }
   if (isNew)
-    f.print("time,uptime_min,station,model,address,soc,ac_in_w,ac_out_w,dc_in_w,dc_out_w,ac_on,dc_on,remain_wh,calc_pct\n");
+    f.print("time,uptime_min,station,model,address,soc,ac_in_w,ac_out_w,dc_in_w,dc_out_w,ac_on,dc_on,remain_wh,calc_pct,"
+            "batt_v,batt_a,batt_w,state,min_to_full,min_to_empty,pack_soc\n");
   f.print(lines);
   f.close();
 }
@@ -3303,8 +3385,9 @@ static void handleSettingsForm() {
   }
   if (!registeredCount()) h += "<p>登録した機器がありません。機器の登録は CoreS3 の画面で行います。</p>";
   h += "<h3>電力量パネルの表示</h3><select name=emode>";
-  const char *em[5] = {"1H（直近1時間）", "TOTAL（満充電からの合計）", "REMAIN（残量）", "TIME LEFT（あと何時間）", "時計"};
-  for (int k = 0; k < 5; k++)
+  const char *em[6] = {"1H（直近1時間）", "TOTAL（満充電からの合計）", "REMAIN（残量）", "TIME LEFT（あと何時間）", "時計",
+                       "BATT（電池の電圧と電池側の W）"};
+  for (int k = 0; k < 6; k++)
     h += String("<option value=") + k + (energyMode == k ? " selected" : "") + ">" + em[k] + "</option>";
   h += "</select>";
   h += "<h3>画面の明るさ</h3><select name=bright>";
@@ -3479,7 +3562,7 @@ static void handleStats() {
   uint32_t t0 = millis();
   File f = SD.open((String(SD_LOGDIR) + "/" + day + ".csv").c_str(), FILE_READ);
   if (f) {
-    char line[192];
+    char line[256];
     int len = 0;
     uint8_t buf[512];
     bool header = true;
@@ -3499,11 +3582,11 @@ static void handleStats() {
           continue;
         }
         // time,uptime_min,station,model,address,soc,ac_in_w,ac_out_w,dc_in_w,dc_out_w,ac_on,dc_on,remain_wh,calc_pct
-        char *fld[14];
+        char *fld[24];
         int nf = 0;
         char *q = line;
         fld[nf++] = q;
-        while (*q && nf < 14) {
+        while (*q && nf < 24) {
           if (*q == ',') {
             *q = 0;
             fld[nf++] = q + 1;
@@ -3634,7 +3717,7 @@ template <typename F>
 static void csvForEach(const String &path, F fn) {
   File f = SD.open(path.c_str(), FILE_READ);
   if (!f) return;
-  char line[192];
+  char line[256];
   int len = 0;
   uint8_t buf[512];
   bool header = true;
@@ -3653,11 +3736,11 @@ static void csvForEach(const String &path, F fn) {
         header = false;
         continue;
       }
-      char *fld[16];
+      char *fld[24];
       int nf = 0;
       char *q = line;
       fld[nf++] = q;
-      while (*q && nf < 16) {
+      while (*q && nf < 24) {
         if (*q == ',') {
           *q = 0;
           fld[nf++] = q + 1;
@@ -4215,6 +4298,7 @@ void setup() {
   C_SUB = M5.Display.color565(138, 150, 163);
   C_GREEN = M5.Display.color565(60, 207, 122);
   C_SKY = M5.Display.color565(90, 180, 255);
+  C_VIOLET = M5.Display.color565(185, 145, 255);
   C_AMBER = M5.Display.color565(242, 179, 61);
   C_RED = M5.Display.color565(239, 91, 91);
   C_BLUE = M5.Display.color565(40, 100, 170);
@@ -4320,6 +4404,7 @@ void loop() {
   }
   if (readBoardBattery()) requestRender();
   lightLoop();
+  timeDiagLoop();
   if (energyMode == EM_CLOCK) {  // the clock panel: redraw when the minute turns
     static int lastMin = -1;
     time_t now = time(nullptr);
