@@ -395,6 +395,13 @@ struct Energy {
     return sum;
   }
   float hourIn(uint32_t now) const { return hour(hrIn, now); }
+  int hourMins(uint32_t now) const {  // minutes of the last hour that have data
+    uint32_t m = now / 60000;
+    int n = 0;
+    for (int k = 0; k < 60; k++)
+      if (hrMin[k] != UINT32_MAX && m - hrMin[k] < 60) n++;
+    return n;
+  }
   float hourOut(uint32_t now) const { return hour(hrOut, now); }
 };
 
@@ -1174,7 +1181,7 @@ struct SmoothFont {
 };
 static SmoothFont fSoc, fPct, fVal, fBtn, fHdr, fLbl;
 
-static uint16_t C_BG, C_CARD, C_LINE, C_TEXT, C_SUB, C_GREEN, C_AMBER, C_RED, C_BLUE, C_OFF;
+static uint16_t C_BG, C_CARD, C_LINE, C_TEXT, C_SUB, C_GREEN, C_AMBER, C_RED, C_BLUE, C_OFF, C_SKY;
 
 struct Rect {
   int x, y, w, h;
@@ -1419,7 +1426,7 @@ static uint32_t dcHoldLeft() {
 }
 
 // Energy panel right of the charge. A tap cycles 1H -> TOTAL -> REMAIN (remembered).
-enum EnergyMode : uint8_t { EM_HOUR, EM_TOTAL, EM_REMAIN, EM_COUNT };
+enum EnergyMode : uint8_t { EM_HOUR, EM_TOTAL, EM_REMAIN, EM_TIME, EM_COUNT };
 static uint8_t energyMode = EM_HOUR;
 
 static void saveEnergyMode() {
@@ -1450,11 +1457,59 @@ static void fmtWh(float wh, String &num, const char *&unit) {
   num = b;
 }
 
+// How long the station lasts at the pace of the last hour (or, while it is
+// charging faster than it is used, how long until full).
+// Returns false while there is not enough to go on.
+struct TimeLeft {
+  bool ok = false, charging = false, idle = false;
+  float hours = 0;   // to empty, or to full while charging
+  float netW = 0;    // average out - in over the last hour (W)
+};
+static TimeLeft timeLeft(int i) {
+  TimeLeft t;
+  if (i < 0 || i >= MAX_SLOTS) return t;
+  Link &L = links[i];
+  if (!L.status.valid) return t;
+  uint32_t now = millis();
+  int mins = L.energy.hourMins(now);
+  if (mins < 5) return t;  // just connected: wait for 5 minutes of data
+  uint32_t cap = capWh[i];
+  float rem = -1;
+  if (cap > 0 && L.energy.remValid) rem = L.energy.remWh;
+  else if (cap > 0 && L.status.soc >= 0) rem = L.status.soc * cap / 100.0f;
+  if (rem < 0) return t;
+  rem = constrain(rem, 0.0f, (float)cap);
+  t.netW = (L.energy.hourOut(now) - L.energy.hourIn(now)) * 60.0f / mins;
+  t.ok = true;
+  if (t.netW > 1.0f) {
+    t.hours = rem / t.netW;
+  } else if (t.netW < -1.0f) {
+    t.charging = true;
+    t.hours = (cap - rem) / -t.netW;
+  } else {
+    t.idle = true;
+  }
+  return t;
+}
+static String hmText(float h) {  // 6.33 -> "6:20"
+  if (h >= 100) return ">99";
+  int m = (int)(h * 60 + 0.5f);
+  char b[12];
+  snprintf(b, sizeof b, "%d:%02d", m / 60, m % 60);
+  return b;
+}
+static String hmSpeech(float h) {  // 6.33 -> "6 時間 20 分"
+  if (h >= 100) return "100 時間以上";
+  int m = (int)(h * 60 + 0.5f);
+  if (m < 60) return String(m) + " 分";
+  return String(m / 60) + " 時間" + (m % 60 ? " " + String(m % 60) + " 分" : String(""));
+}
+
 static void drawEnergy(int x) {
   const int Y = 38, H = 62, R = 314;
   Link *L = A();
   uint32_t now = millis();
-  uint16_t frame = energyMode == EM_TOTAL ? C_AMBER : energyMode == EM_REMAIN ? C_GREEN : 0;
+  uint16_t frame = energyMode == EM_TOTAL ? C_AMBER : energyMode == EM_REMAIN ? C_GREEN : energyMode == EM_TIME ? C_SKY : 0;
   uint16_t lblCol = frame ? frame : C_SUB;
   canvas.fillRoundRect(x, Y, R - x, H, 10, C_CARD);
   if (frame) {
@@ -1467,7 +1522,21 @@ static void drawEnergy(int x) {
   String num[2] = {"--", "--"};
   const char *unit[2] = {"Wh", "Wh"};
   bool bright[2] = {false, false};
-  if (energyMode == EM_REMAIN) {
+  if (energyMode == EM_TIME) {
+    // time left at the pace of the last hour; average net W below
+    TimeLeft t = timeLeft(activeSlot);
+    uint32_t cap = activeSlot >= 0 ? capWh[activeSlot] : 0;
+    label[0] = cap == 0 ? "SET CAP" : t.charging ? "TO FULL" : "TIME LEFT";
+    label[1] = t.charging ? "AVG IN" : "AVG OUT";
+    unit[0] = "h";
+    unit[1] = "W";
+    if (t.ok) {
+      num[0] = t.idle ? String("--") : hmText(t.hours);
+      num[1] = String((int)(fabsf(t.netW) + 0.5f));
+      bright[0] = !t.idle;
+      bright[1] = true;
+    }
+  } else if (energyMode == EM_REMAIN) {
     // remaining energy and the % worked out from it (finer than the station's %)
     uint32_t cap = activeSlot >= 0 ? capWh[activeSlot] : 0;
     bool est = L && L->energy.remEst;
@@ -2139,6 +2208,10 @@ static String sayStatus(int i) {
   t += "。";
   int in = max(0, st.acIn) + max(0, st.dcIn);
   if (in > 0) t += "入力 " + String(in) + " ワットで充電中です。";
+  TimeLeft tl = timeLeft(i);
+  if (tl.ok && !tl.idle)
+    t += tl.charging ? "このペースで満充電まで約 " + hmSpeech(tl.hours) + "です。"
+                     : "このペースであと約 " + hmSpeech(tl.hours) + "使えます。";
   return t;
 }
 
@@ -2197,7 +2270,7 @@ static void handleRoot() {
     h += "<a class='b off' href='/api/dc?on=0&confirm=1" + q +
          "' onclick=\"return confirm('DC をオフにしますか？')\">DC オフ</a>";
   }
-  h += "<p><a href='/'>更新</a> ・ <a href='/settings'>設定</a> ・ <a href='/sd'>SDとログ</a> ・ "
+  h += "<p><a href='/'>更新</a> ・ <a href='/settings'>設定</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
        "<a href='/shortcuts'>ショートカット</a> ・ <a href='/wifi'>Wi-Fi 設定</a></p>"
        "<script>fetch('/api/time?epoch='+Math.floor(Date.now()/1000))</script></body></html>";
   web.send(200, "text/html; charset=utf-8", h);
@@ -2519,7 +2592,7 @@ static void touchKeepAwake() {  // re-run the library's own touch setup
   if (t) t->init();
 }
 
-static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-08f (register dump: D key or hold the % area 3 s)";
+static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-08j (register dump: D key or hold the % area 3 s)";
 
 static void startDump() {
   if (activeSlot < 0 || !activeLive()) {
@@ -2663,7 +2736,7 @@ static void handleInput() {
     headHoldFired = false;
     if (T_ENERGY.hit(tx, ty) && !headPress) {
       sndTap();
-      energyMode = (energyMode + 1) % EM_COUNT;  // 1H -> TOTAL -> REMAIN
+      energyMode = (energyMode + 1) % EM_COUNT;  // 1H -> TOTAL -> REMAIN -> TIME
       saveEnergyMode();
       requestRender();
     } else if (T_AC.hit(tx, ty)) {
@@ -3195,7 +3268,7 @@ static String htmlEsc(const String &s) {
 static void sendPage(const String &body) {
   String h = PAGE_HEAD;
   h += body;
-  h += "<p><a href='/'>操作</a> ・ <a href='/settings'>設定</a> ・ <a href='/sd'>SDとログ</a> ・ "
+  h += "<p><a href='/'>操作</a> ・ <a href='/settings'>設定</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
        "<a href='/shortcuts'>ショートカット</a></p></body></html>";
   web.send(200, "text/html; charset=utf-8", h);
 }
@@ -3217,8 +3290,8 @@ static void handleSettingsForm() {
   }
   if (!registeredCount()) h += "<p>登録した機器がありません。機器の登録は CoreS3 の画面で行います。</p>";
   h += "<h3>電力量パネルの表示</h3><select name=emode>";
-  const char *em[3] = {"1H（直近1時間）", "TOTAL（満充電からの合計）", "REMAIN（残量）"};
-  for (int k = 0; k < 3; k++)
+  const char *em[4] = {"1H（直近1時間）", "TOTAL（満充電からの合計）", "REMAIN（残量）", "TIME LEFT（あと何時間）"};
+  for (int k = 0; k < 4; k++)
     h += String("<option value=") + k + (energyMode == k ? " selected" : "") + ">" + em[k] + "</option>";
   h += "</select>";
   h += "<h3>画面の明るさ</h3><select name=bright>";
@@ -3297,6 +3370,546 @@ static void handleSettingsSave() {
            (wifiChanged ? "<p>Wi-Fi の設定が変わったので、つなぎ直します。少し待ってから開き直してください。</p>" : "") +
            (sdOk ? "<p>SD カードにもバックアップしました。</p>" : "<p>SD カードがないため、本体にだけ保存しました。</p>"));
   if (wifiChanged) wifiApplyAt = millis() + 1500;
+}
+
+// ---- statistics page: one day of the CSV log as graphs and totals ----
+// /stats?d=YYYYMMDD&st=N  (defaults: the newest log, the station on screen)
+static const int ST_BUCKETS = 288;  // 5-minute buckets over 24 h
+
+static std::vector<String> logDays() {  // "20261208", newest first
+  std::vector<String> d;
+  File dir = SD.open(SD_LOGDIR);
+  if (dir) {
+    File e;
+    while ((e = dir.openNextFile())) {
+      String n = e.name();
+      e.close();
+      int sl = n.lastIndexOf('/');
+      if (sl >= 0) n = n.substring(sl + 1);
+      if (n.length() == 12 && n.endsWith(".csv")) d.push_back(n.substring(0, 8));
+    }
+    dir.close();
+  }
+  std::sort(d.begin(), d.end());
+  std::reverse(d.begin(), d.end());
+  return d;
+}
+
+// chart helpers shared by the day / month / year pages
+static const char *STATS_JS = R"JS(
+function draw(id,sets,maxv){var c=document.getElementById(id),r=window.devicePixelRatio||1,w=c.clientWidth,ht=c.clientHeight;
+c.width=w*r;c.height=ht*r;var x=c.getContext('2d');x.scale(r,r);var L=34,B=18,T=6,W=w-L-6,H=ht-B-T;
+x.font='11px sans-serif';x.fillStyle='#9aa7b6';x.strokeStyle='#263241';x.lineWidth=1;
+for(var i=0;i<=4;i++){var y=T+H-H*i/4;x.beginPath();x.moveTo(L,y);x.lineTo(L+W,y);x.stroke();x.fillText(Math.round(maxv*i/4),2,y+4);}
+for(var hr=0;hr<=24;hr+=3){var X=L+W*hr/24;x.fillText(hr,X-4,ht-4);}
+sets.forEach(function(s){x.strokeStyle=s.c;x.lineWidth=2;x.beginPath();var on=false;
+s.d.forEach(function(v,k){if(v===null){on=false;return;}var X=L+W*(k+0.5)/288,Y=T+H-H*Math.min(v,maxv)/maxv;
+if(on)x.lineTo(X,Y);else x.moveTo(X,Y);on=true;});x.stroke();});}
+function bars(id,labels,sets,maxv){var c=document.getElementById(id),r=window.devicePixelRatio||1,w=c.clientWidth,ht=c.clientHeight;
+c.width=w*r;c.height=ht*r;var x=c.getContext('2d');x.scale(r,r);var L=40,B=18,T=6,W=w-L-6,H=ht-B-T,n=labels.length,bw=W/n;
+x.font='11px sans-serif';x.fillStyle='#9aa7b6';x.strokeStyle='#263241';x.lineWidth=1;
+for(var i=0;i<=4;i++){var y=T+H-H*i/4;x.beginPath();x.moveTo(L,y);x.lineTo(L+W,y);x.stroke();x.fillText(Math.round(maxv*i/4),2,y+4);}
+for(var k=0;k<n;k++){var base=0;if(labels[k]!=='')x.fillStyle='#9aa7b6',x.fillText(labels[k],L+bw*k+bw/2-(labels[k].length*3),ht-4);
+sets.forEach(function(s){var v=s.d[k]||0;if(v<=0)return;var y0=T+H-H*Math.min(base,maxv)/maxv,y1=T+H-H*Math.min(base+v,maxv)/maxv;
+x.fillStyle=s.c;x.fillRect(L+bw*k+bw*0.15,y1,bw*0.7,y0-y1);base+=v;});}}
+function mx(a){var m=10;a.forEach(function(v){if(v>m)m=v;});var s=[50,100,200,300,500,1000,1500,2000,3000,5000];
+for(var i=0;i<s.length;i++)if(m<=s[i])return s[i];return m;}
+)JS";
+
+static String statsTabs(int view, int st) {
+  const char *n[3] = {"日", "月", "年"};
+  const char *v[3] = {"day", "month", "year"};
+  String h = "<h2>統計</h2><p style='font-size:18px'>";
+  for (int k = 0; k < 3; k++)
+    h += k == view ? String("<b style='background:#2f6fd6;padding:4px 14px;border-radius:8px'>") + n[k] + "</b>　"
+                   : String("<a href='/stats?v=") + v[k] + "&st=" + String(st) + "' style='padding:4px 14px'>" + n[k] + "</a>　";
+  return h + "</p>";
+}
+static void handleStatsRange(bool year);
+
+static void handleStats() {
+  if (web.arg("v") == "month" || web.arg("v") == "year") {
+    handleStatsRange(web.arg("v") == "year");
+    return;
+  }
+  if (!sdOk) sdMount(false);
+  int stArg = web.hasArg("st") ? web.arg("st").toInt() : activeSlot + 1;
+  String h = statsTabs(0, stArg);
+  if (!sdOk) {
+    sendPage(h + "<p>SD カードがありません。統計は SD カードの記録（1分ごと）から作ります。</p>");
+    return;
+  }
+  std::vector<String> days = logDays();
+  if (days.empty()) {
+    sendPage(h + "<p>まだ記録がありません。時計が合っていて機器に接続していると、1分ごとに記録されます。</p>");
+    return;
+  }
+  String day = web.arg("d");
+  int di = 0;
+  for (int k = 0; k < (int)days.size(); k++)
+    if (days[k] == day) di = k;
+  day = days[di];
+  int st = web.hasArg("st") ? web.arg("st").toInt() : activeSlot + 1;
+
+  // read the day's file: 5-minute buckets for the graphs, sums for the totals
+  static float bSoc[ST_BUCKETS], bAi[ST_BUCKETS], bDi[ST_BUCKETS], bAo[ST_BUCKETS], bDo[ST_BUCKETS];
+  static uint8_t bN[ST_BUCKETS];
+  for (int k = 0; k < ST_BUCKETS; k++) {
+    bSoc[k] = bAi[k] = bDi[k] = bAo[k] = bDo[k] = 0;
+    bN[k] = 0;
+  }
+  uint8_t seen = 0;  // stations that appear in the file (bit per station)
+  String names[MAX_SLOTS];
+  float inWh = 0, outWh = 0, acInWh = 0, dcInWh = 0;
+  int peakOut = 0, peakIn = 0, socMin = 101, socMax = -1, socFirst = -1, socLast = -1, rows = 0;
+  String peakAt;
+  uint32_t t0 = millis();
+  File f = SD.open((String(SD_LOGDIR) + "/" + day + ".csv").c_str(), FILE_READ);
+  if (f) {
+    char line[192];
+    int len = 0;
+    uint8_t buf[512];
+    bool header = true;
+    for (;;) {
+      int n = f.read(buf, sizeof buf);
+      if (n <= 0) break;
+      for (int b = 0; b < n; b++) {
+        char c = (char)buf[b];
+        if (c != '\n') {
+          if (len < (int)sizeof line - 1) line[len++] = c;
+          continue;
+        }
+        line[len] = 0;
+        len = 0;
+        if (header) {  // first line: column names
+          header = false;
+          continue;
+        }
+        // time,uptime_min,station,model,address,soc,ac_in_w,ac_out_w,dc_in_w,dc_out_w,ac_on,dc_on,remain_wh,calc_pct
+        char *fld[14];
+        int nf = 0;
+        char *q = line;
+        fld[nf++] = q;
+        while (*q && nf < 14) {
+          if (*q == ',') {
+            *q = 0;
+            fld[nf++] = q + 1;
+          }
+          q++;
+        }
+        if (nf < 10 || strlen(fld[0]) < 16) continue;  // no clock: can't place it in the day
+        int sn = atoi(fld[2]);
+        if (sn < 1 || sn > MAX_SLOTS) continue;
+        if (!(seen & (1 << (sn - 1)))) {
+          seen |= 1 << (sn - 1);
+          names[sn - 1] = fld[3];
+        }
+        if (sn != st) continue;
+        int hh = atoi(fld[0] + 11), mm = atoi(fld[0] + 14);
+        int k = constrain((hh * 60 + mm) / 5, 0, ST_BUCKETS - 1);
+        int soc = atoi(fld[5]), ai = atoi(fld[6]), ao = atoi(fld[7]), dci = atoi(fld[8]), dco = atoi(fld[9]);
+        int in = max(0, ai) + max(0, dci), out = max(0, ao) + max(0, dco);
+        bSoc[k] += soc;
+        bAi[k] += max(0, ai);
+        bDi[k] += max(0, dci);
+        bAo[k] += max(0, ao);
+        bDo[k] += max(0, dco);
+        bN[k]++;
+        inWh += in / 60.0f;  // one row = one minute
+        outWh += out / 60.0f;
+        acInWh += max(0, ai) / 60.0f;
+        dcInWh += max(0, dci) / 60.0f;
+        if (out > peakOut) {
+          peakOut = out;
+          peakAt = String(fld[0] + 11).substring(0, 5);
+        }
+        peakIn = max(peakIn, in);
+        socMin = min(socMin, soc);
+        socMax = max(socMax, soc);
+        if (socFirst < 0) socFirst = soc;
+        socLast = soc;
+        rows++;
+      }
+    }
+    f.close();
+  }
+  Serial.printf("[stats] %s No.%d: %d rows in %lu ms\n", day.c_str(), st, rows, (unsigned long)(millis() - t0));
+  if (!(seen & (1 << (st - 1)))) {  // that station isn't in this file: show the first one that is
+    for (int k = 0; k < MAX_SLOTS; k++)
+      if (seen & (1 << k)) {
+        web.sendHeader("Location", "/stats?d=" + day + "&st=" + String(k + 1), true);
+        web.send(302, "text/plain", "");
+        return;
+      }
+  }
+
+  // header: day and station pickers
+  String dl = day.substring(0, 4) + "/" + day.substring(4, 6) + "/" + day.substring(6, 8);
+  h += "<p>";
+  if (di + 1 < (int)days.size()) h += "<a href='/stats?d=" + days[di + 1] + "&st=" + String(st) + "'>◀ 前の日</a>　";
+  h += "<b>" + dl + "</b>";
+  if (di > 0) h += "　<a href='/stats?d=" + days[di - 1] + "&st=" + String(st) + "'>次の日 ▶</a>";
+  h += "</p><p>";
+  for (int k = 0; k < MAX_SLOTS; k++)
+    if (seen & (1 << k))
+      h += String(k + 1 == st ? "<b>" : "<a href='/stats?d=" + day + "&st=" + String(k + 1) + "'>") + String(k + 1) +
+           "号機 " + htmlEsc(names[k]) + (k + 1 == st ? "</b>" : "</a>") + "　";
+  h += "</p>";
+  if (!rows) {
+    sendPage(h + "<p>この日の記録はありません。</p>");
+    return;
+  }
+
+  // totals
+  char b[96];
+  h += "<table style='width:100%;border-collapse:collapse;font-size:15px'>";
+  auto row = [&](const char *k, const String &v) {
+    h += String("<tr><td style='padding:6px 0;color:#9aa7b6'>") + k + "</td><td style='text-align:right'>" + v + "</td></tr>";
+  };
+  snprintf(b, sizeof b, "%.0f Wh（AC %.0f ／ DC %.0f）", inWh, acInWh, dcInWh);
+  row("充電した量", b);
+  snprintf(b, sizeof b, "%.0f Wh", outWh);
+  row("使った量", b);
+  row("最大出力", String(peakOut) + " W（" + peakAt + "）");
+  row("最大入力", String(peakIn) + " W");
+  row("残量", String(socFirst) + "% → " + String(socLast) + "%（最低 " + String(socMin) + "%・最高 " + String(socMax) + "%）");
+  snprintf(b, sizeof b, "%d 時間 %d 分", rows / 60, rows % 60);
+  row("記録した時間", b);
+  h += "</table><p class=s>1分ごとの記録から計算しています（待機電力は含みません）。</p>";
+
+  // graphs: data as arrays, drawn by the browser
+  String arr[5];
+  float *src[5] = {bSoc, bAi, bDi, bAo, bDo};
+  for (int j = 0; j < 5; j++) {
+    arr[j] = "[";
+    for (int k = 0; k < ST_BUCKETS; k++) {
+      if (k) arr[j] += ",";
+      arr[j] += bN[k] ? String((int)(src[j][k] / bN[k] + 0.5f)) : String("null");
+    }
+    arr[j] += "]";
+  }
+  const char *legend = "<p class=s><span style='color:#ffb340'>■</span> AC　<span style='color:#5ab4ff'>■</span> DC</p>";
+  h += "<h3>残量（%）</h3><canvas id=g1 style='width:100%;height:150px'></canvas>";
+  h += "<h3>入力（充電・W）</h3><canvas id=g2 style='width:100%;height:160px'></canvas>";
+  h += legend;
+  h += "<h3>出力（使用・W）</h3><canvas id=g3 style='width:100%;height:160px'></canvas>";
+  h += legend;
+  h += "<script>var S=" + arr[0] + ",AI=" + arr[1] + ",DI=" + arr[2] + ",AO=" + arr[3] + ",DO=" + arr[4] + ";";
+  h += STATS_JS;
+  h += R"JS(
+draw('g1',[{d:S,c:'#3ccf7a'}],100);
+draw('g2',[{d:AI,c:'#ffb340'},{d:DI,c:'#5ab4ff'}],mx(AI.concat(DI)));
+draw('g3',[{d:AO,c:'#ffb340'},{d:DO,c:'#5ab4ff'}],mx(AO.concat(DO)));
+)JS";
+  h += "</script>";
+  sendPage(h);
+}
+
+// ---- month / year statistics ----
+// Every finished day is summed up once into /bluetti/daily.csv (one line per
+// day and station), so a month or a year opens without reading every log.
+static const char *SD_DAILY = "/bluetti/daily.csv";
+struct DayTot {
+  String day, model;
+  int st = 0;
+  float ai = 0, di = 0, ao = 0, dout = 0;  // Wh: AC in, DC in, AC out, DC out
+  int peak = 0, smin = 101, smax = -1, mins = 0;
+};
+
+// calls fn(fields, count) for every data line of a CSV file (header skipped)
+template <typename F>
+static void csvForEach(const String &path, F fn) {
+  File f = SD.open(path.c_str(), FILE_READ);
+  if (!f) return;
+  char line[192];
+  int len = 0;
+  uint8_t buf[512];
+  bool header = true;
+  for (;;) {
+    int n = f.read(buf, sizeof buf);
+    if (n <= 0) break;
+    for (int b = 0; b < n; b++) {
+      char c = (char)buf[b];
+      if (c != '\n') {
+        if (len < (int)sizeof line - 1) line[len++] = c;
+        continue;
+      }
+      line[len] = 0;
+      len = 0;
+      if (header) {
+        header = false;
+        continue;
+      }
+      char *fld[16];
+      int nf = 0;
+      char *q = line;
+      fld[nf++] = q;
+      while (*q && nf < 16) {
+        if (*q == ',') {
+          *q = 0;
+          fld[nf++] = q + 1;
+        }
+        q++;
+      }
+      fn(fld, nf);
+    }
+  }
+  f.close();
+}
+
+// sums one day's log for every station in it
+static void sumDay(const String &day, std::vector<DayTot> &out) {
+  DayTot t[MAX_SLOTS];
+  csvForEach(String(SD_LOGDIR) + "/" + day + ".csv", [&](char **fld, int nf) {
+    if (nf < 10 || strlen(fld[0]) < 16) return;
+    int sn = atoi(fld[2]);
+    if (sn < 1 || sn > MAX_SLOTS) return;
+    DayTot &d = t[sn - 1];
+    if (!d.mins) d.model = fld[3];
+    int soc = atoi(fld[5]), ai = max(0, atoi(fld[6])), ao = max(0, atoi(fld[7])), di = max(0, atoi(fld[8])),
+        dout = max(0, atoi(fld[9]));
+    d.ai += ai / 60.0f;
+    d.ao += ao / 60.0f;
+    d.di += di / 60.0f;
+    d.dout += dout / 60.0f;
+    d.peak = max(d.peak, ao + dout);
+    d.smin = min(d.smin, soc);
+    d.smax = max(d.smax, soc);
+    d.mins++;
+  });
+  for (int k = 0; k < MAX_SLOTS; k++)
+    if (t[k].mins) {
+      t[k].day = day;
+      t[k].st = k + 1;
+      out.push_back(t[k]);
+    }
+}
+
+static String dayTotLine(const DayTot &d) {
+  char b[160];
+  snprintf(b, sizeof b, "%s,%d,%s,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%d\n", d.day.c_str(), d.st, d.model.c_str(), d.ai, d.di,
+           d.ao, d.dout, d.peak, d.smin, d.smax, d.mins);
+  return b;
+}
+
+// all day totals: the cached ones, plus up to a few missing days summed now
+// (the rest next time, so the page never stalls), plus today live.
+static std::vector<DayTot> dailyTotals(int &pending) {
+  std::vector<DayTot> v;
+  csvForEach(SD_DAILY, [&](char **fld, int nf) {
+    if (nf < 11) return;
+    DayTot d;
+    d.day = fld[0];
+    d.st = atoi(fld[1]);
+    d.model = fld[2];
+    d.ai = atof(fld[3]);
+    d.di = atof(fld[4]);
+    d.ao = atof(fld[5]);
+    d.dout = atof(fld[6]);
+    d.peak = atoi(fld[7]);
+    d.smin = atoi(fld[8]);
+    d.smax = atoi(fld[9]);
+    d.mins = atoi(fld[10]);
+    v.push_back(d);
+  });
+  String today = clockValid() ? clockText("%Y%m%d") : String("");
+  std::vector<String> days = logDays();
+  std::vector<String> todo;
+  for (auto &d : days) {
+    if (d == today) continue;
+    bool have = false;
+    for (auto &x : v)
+      if (x.day == d) {
+        have = true;
+        break;
+      }
+    if (!have) todo.push_back(d);
+  }
+  pending = 0;
+  uint32_t t0 = millis();
+  for (auto &d : todo) {
+    if (millis() - t0 > 6000) {  // enough for one page; the rest next time
+      pending++;
+      continue;
+    }
+    size_t before = v.size();
+    sumDay(d, v);
+    if (v.size() == before) {  // empty file: remember it as empty
+      DayTot e;
+      e.day = d;
+      e.st = 0;
+      v.push_back(e);
+    }
+    bool isNew = !SD.exists(SD_DAILY);
+    File f = SD.open(SD_DAILY, FILE_APPEND);
+    if (f) {
+      if (isNew) f.print("day,station,model,ac_in_wh,dc_in_wh,ac_out_wh,dc_out_wh,peak_out_w,soc_min,soc_max,minutes\n");
+      for (size_t k = before; k < v.size(); k++) f.print(dayTotLine(v[k]));
+      f.close();
+    }
+    esp_task_wdt_reset();
+  }
+  if (today.length()) sumDay(today, v);
+  Serial.printf("[stats] %u day totals, %u summed now, %d left, %lu ms\n", (unsigned)v.size(),
+                (unsigned)(todo.size() - pending), pending, (unsigned long)(millis() - t0));
+  return v;
+}
+
+static void handleStatsRange(bool year) {
+  if (!sdOk) sdMount(false);
+  int st = web.hasArg("st") ? web.arg("st").toInt() : activeSlot + 1;
+  String h = statsTabs(year ? 2 : 1, st);
+  if (!sdOk) {
+    sendPage(h + "<p>SD カードがありません。</p>");
+    return;
+  }
+  int pending = 0;
+  std::vector<DayTot> all = dailyTotals(pending);
+  // period: YYYYMM (month) or YYYY (year); default = the newest day's
+  String newest;
+  for (auto &d : all)
+    if (d.st && d.day > newest) newest = d.day;
+  if (!newest.length()) {
+    sendPage(h + "<p>まだ記録がありません。</p>");
+    return;
+  }
+  String per = web.arg("p");
+  if (per.length() != (year ? 4 : 6)) per = newest.substring(0, year ? 4 : 6);
+  int Y = per.substring(0, 4).toInt(), M = year ? 0 : per.substring(4, 6).toInt();
+
+  uint8_t seen = 0;
+  String names[MAX_SLOTS];
+  for (auto &d : all)
+    if (d.st >= 1 && d.st <= MAX_SLOTS && d.day.startsWith(per)) {
+      seen |= 1 << (d.st - 1);
+      names[d.st - 1] = d.model;
+    }
+  if (seen && !(seen & (1 << (st - 1))))
+    for (int k = 0; k < MAX_SLOTS; k++)
+      if (seen & (1 << k)) {
+        st = k + 1;
+        break;
+      }
+
+  // buckets: days of the month, or months of the year
+  const int NB = year ? 12 : 31;
+  float ai[31] = {0}, di[31] = {0}, ao[31] = {0}, dout[31] = {0};
+  int peak = 0, peakIdx = -1, smin = 101, daysRec = 0, mins = 0;
+  float tai = 0, tdi = 0, tao = 0, tdo = 0;
+  for (auto &d : all) {
+    if (d.st != st || !d.day.startsWith(per)) continue;
+    int k = year ? d.day.substring(4, 6).toInt() - 1 : d.day.substring(6, 8).toInt() - 1;
+    if (k < 0 || k >= NB) continue;
+    ai[k] += d.ai;
+    di[k] += d.di;
+    ao[k] += d.ao;
+    dout[k] += d.dout;
+    tai += d.ai;
+    tdi += d.di;
+    tao += d.ao;
+    tdo += d.dout;
+    if (d.peak > peak) {
+      peak = d.peak;
+      peakIdx = d.day.substring(6, 8).toInt();
+    }
+    smin = min(smin, d.smin);
+    daysRec++;
+    mins += d.mins;
+  }
+
+  // navigation
+  String prev, next, label;
+  if (year) {
+    prev = String(Y - 1);
+    next = String(Y + 1);
+    label = String(Y) + " 年";
+  } else {
+    char b[8];
+    snprintf(b, sizeof b, "%04d%02d", M == 1 ? Y - 1 : Y, M == 1 ? 12 : M - 1);
+    prev = b;
+    snprintf(b, sizeof b, "%04d%02d", M == 12 ? Y + 1 : Y, M == 12 ? 1 : M + 1);
+    next = b;
+    label = String(Y) + " 年 " + String(M) + " 月";
+  }
+  String v = year ? "year" : "month";
+  String oldest = newest;
+  for (auto &d : all)
+    if (d.st && d.day < oldest) oldest = d.day;
+  h += "<p>";
+  if (prev >= oldest.substring(0, prev.length()))
+    h += "<a href='/stats?v=" + v + "&p=" + prev + "&st=" + String(st) + "'>◀ 前</a>　";
+  h += "<b>" + label + "</b>";
+  if (next <= newest.substring(0, next.length()))
+    h += "　<a href='/stats?v=" + v + "&p=" + next + "&st=" + String(st) + "'>次 ▶</a>";
+  h += "</p><p>";
+  for (int k = 0; k < MAX_SLOTS; k++)
+    if (seen & (1 << k))
+      h += String(k + 1 == st ? "<b>" : "<a href='/stats?v=" + v + "&p=" + per + "&st=" + String(k + 1) + "'>") +
+           String(k + 1) + "号機 " + htmlEsc(names[k]) + (k + 1 == st ? "</b>" : "</a>") + "　";
+  h += "</p>";
+  if (pending) h += "<p class=s>古い記録を集計中です（残り " + String(pending) + " 日）。もう一度開くと続きを集計します。</p>";
+  if (!daysRec) {
+    sendPage(h + "<p>この期間の記録はありません。</p>");
+    return;
+  }
+
+  char b[96];
+  h += "<table style='width:100%;border-collapse:collapse;font-size:15px'>";
+  auto row = [&](const char *k, const String &val) {
+    h += String("<tr><td style='padding:6px 0;color:#9aa7b6'>") + k + "</td><td style='text-align:right'>" + val + "</td></tr>";
+  };
+  auto kwh = [](float wh) {
+    char t[24];
+    if (wh >= 10000) snprintf(t, sizeof t, "%.1f kWh", wh / 1000);
+    else snprintf(t, sizeof t, "%.0f Wh", wh);
+    return String(t);
+  };
+  row("充電した量", kwh(tai + tdi) + "（AC " + kwh(tai) + " ／ DC " + kwh(tdi) + "）");
+  row("使った量", kwh(tao + tdo) + "（AC " + kwh(tao) + " ／ DC " + kwh(tdo) + "）");
+  snprintf(b, sizeof b, "%.0f Wh", (tao + tdo) / daysRec);
+  row("1日あたりの使用", b);
+  row("最大出力", String(peak) + " W" + (!year && peakIdx > 0 ? "（" + String(peakIdx) + " 日）" : String("")));
+  row("最低残量", String(smin) + "%");
+  snprintf(b, sizeof b, "%d 日（%d 時間）", daysRec, mins / 60);
+  row("記録した日", b);
+  h += "</table>";
+
+  String lab = "[", A[4];
+  float *src[4] = {ai, di, ao, dout};
+  for (int j = 0; j < 4; j++) A[j] = "[";
+  for (int k = 0; k < NB; k++) {
+    String c = k ? "," : "";
+    bool show = year || k == 0 || (k + 1) % 5 == 0;
+    lab += c + "'" + (show ? String(k + 1) : String("")) + "'";
+    for (int j = 0; j < 4; j++) A[j] += c + String((int)(src[j][k] + 0.5f));
+  }
+  lab += "]";
+  for (int j = 0; j < 4; j++) A[j] += "]";
+  const char *legend = "<p class=s><span style='color:#ffb340'>■</span> AC　<span style='color:#5ab4ff'>■</span> DC</p>";
+  String unit = year ? "月ごと" : "日ごと";
+  h += "<h3>入力（充電・Wh、" + unit + "）</h3><canvas id=g2 style='width:100%;height:170px'></canvas>";
+  h += legend;
+  h += "<h3>出力（使用・Wh、" + unit + "）</h3><canvas id=g3 style='width:100%;height:170px'></canvas>";
+  h += legend;
+  if (!year) {  // days of the month: links to the day page
+    h += "<p>";
+    for (auto &d : all)
+      if (d.st == st && d.day.startsWith(per))
+        h += "<a href='/stats?d=" + d.day + "&st=" + String(st) + "'>" + String(d.day.substring(6, 8).toInt()) + "日</a>　";
+    h += "</p>";
+  }
+  h += "<script>";
+  h += STATS_JS;
+  h += "var LB=" + lab + ",AI=" + A[0] + ",DI=" + A[1] + ",AO=" + A[2] + ",DO=" + A[3] + ";";
+  h += R"JS(
+function sum(a,b){return a.map(function(v,k){return v+b[k];});}
+function mx2(a){var m=10;a.forEach(function(v){if(v>m)m=v;});var p=Math.pow(10,Math.floor(Math.log10(m)));
+var s=[1,1.5,2,2.5,3,4,5,6,8,10];for(var i=0;i<s.length;i++)if(m<=s[i]*p)return s[i]*p;return 10*p;}
+bars('g2',LB,[{d:AI,c:'#ffb340'},{d:DI,c:'#5ab4ff'}],mx2(sum(AI,DI)));
+bars('g3',LB,[{d:AO,c:'#ffb340'},{d:DO,c:'#5ab4ff'}],mx2(sum(AO,DO)));
+)JS";
+  h += "</script>";
+  sendPage(h);
 }
 
 static void handleSdPage() {
@@ -3500,6 +4113,7 @@ static void sdWebRoutes() {
   web.on("/sd/restore", HTTP_POST, [] { handleSdAction(1); });
   web.on("/sd/format", HTTP_POST, [] { handleSdAction(2); });
   web.on("/shortcuts", HTTP_GET, handleShortcuts);
+  web.on("/stats", HTTP_GET, handleStats);
   web.on("/api/time", [] {  // the page sends the phone's clock
     time_t e = (time_t)web.arg("epoch").toInt();
     if (e > 1700000000 && (!clockValid() || labs((long)(e - time(nullptr))) > 30)) clockSet(e, "phone");
@@ -3587,6 +4201,7 @@ void setup() {
   C_TEXT = M5.Display.color565(232, 237, 242);
   C_SUB = M5.Display.color565(138, 150, 163);
   C_GREEN = M5.Display.color565(60, 207, 122);
+  C_SKY = M5.Display.color565(90, 180, 255);
   C_AMBER = M5.Display.color565(242, 179, 61);
   C_RED = M5.Display.color565(239, 91, 91);
   C_BLUE = M5.Display.color565(40, 100, 170);
