@@ -1179,7 +1179,7 @@ struct SmoothFont {
     font.loadFont(&data);
   }
 };
-static SmoothFont fSoc, fPct, fVal, fBtn, fHdr, fLbl;
+static SmoothFont fSoc, fPct, fVal, fBtn, fHdr, fLbl, fClk;
 
 static uint16_t C_BG, C_CARD, C_LINE, C_TEXT, C_SUB, C_GREEN, C_AMBER, C_RED, C_BLUE, C_OFF, C_SKY;
 
@@ -1299,6 +1299,7 @@ static void loadFonts() {
   fBtn.load(PF_BTN);
   fHdr.load(PF_HDR);
   fLbl.load(PF_LBL);
+  fClk.load(PF_CLK);
 }
 
 // ---- CoreS3's own battery (AXP2101 via M5Unified) ----
@@ -1426,7 +1427,7 @@ static uint32_t dcHoldLeft() {
 }
 
 // Energy panel right of the charge. A tap cycles 1H -> TOTAL -> REMAIN (remembered).
-enum EnergyMode : uint8_t { EM_HOUR, EM_TOTAL, EM_REMAIN, EM_TIME, EM_COUNT };
+enum EnergyMode : uint8_t { EM_HOUR, EM_TOTAL, EM_REMAIN, EM_TIME, EM_CLOCK, EM_COUNT };
 static uint8_t energyMode = EM_HOUR;
 
 static void saveEnergyMode() {
@@ -1456,6 +1457,9 @@ static void fmtWh(float wh, String &num, const char *&unit) {
   }
   num = b;
 }
+
+static bool clockValid();
+static String clockText(const char *fmt = "%Y-%m-%d %H:%M");
 
 // How long the station lasts at the pace of the last hour (or, while it is
 // charging faster than it is used, how long until full).
@@ -1512,6 +1516,15 @@ static void drawEnergy(int x) {
   uint16_t frame = energyMode == EM_TOTAL ? C_AMBER : energyMode == EM_REMAIN ? C_GREEN : energyMode == EM_TIME ? C_SKY : 0;
   uint16_t lblCol = frame ? frame : C_SUB;
   canvas.fillRoundRect(x, Y, R - x, H, 10, C_CARD);
+  if (energyMode == EM_CLOCK) {  // just the time, as large as fits
+    String t = clockValid() ? clockText("%H:%M") : String("--:--");
+    canvas.setTextColor(clockValid() ? C_TEXT : C_SUB);
+    canvas.setTextDatum(textdatum_t::baseline_center);
+    canvas.setFont(&fClk.font);  // 52 px: digits are 46 px tall, centred in the 62 px panel
+    if (canvas.textWidth(t) > R - x - 12) canvas.setFont(&fBtn.font);
+    canvas.drawString(t, (x + R) / 2, Y + (H + 46) / 2);
+    return;
+  }
   if (frame) {
     canvas.drawRoundRect(x, Y, R - x, H, 10, frame);
     canvas.drawRoundRect(x + 1, Y + 1, R - x - 2, H - 2, 9, frame);
@@ -2592,7 +2605,7 @@ static void touchKeepAwake() {  // re-run the library's own touch setup
   if (t) t->init();
 }
 
-static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-08j (register dump: D key or hold the % area 3 s)";
+static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-08m (register dump: D key or hold the % area 3 s)";
 
 static void startDump() {
   if (activeSlot < 0 || !activeLive()) {
@@ -2736,7 +2749,7 @@ static void handleInput() {
     headHoldFired = false;
     if (T_ENERGY.hit(tx, ty) && !headPress) {
       sndTap();
-      energyMode = (energyMode + 1) % EM_COUNT;  // 1H -> TOTAL -> REMAIN -> TIME
+      energyMode = (energyMode + 1) % EM_COUNT;  // 1H -> TOTAL -> REMAIN -> TIME -> CLOCK
       saveEnergyMode();
       requestRender();
     } else if (T_AC.hit(tx, ty)) {
@@ -2797,7 +2810,7 @@ static volatile bool ntpSynced = false;  // set by the SNTP callback
 // ---- clock (RTC on the CoreS3 keeps time while powered off) ----
 static bool clockValid() { return time(nullptr) > 1700000000; }
 
-static String clockText(const char *fmt = "%Y-%m-%d %H:%M") {
+static String clockText(const char *fmt) {
   if (!clockValid()) return "-";
   time_t e = time(nullptr);
   tm t;
@@ -3290,8 +3303,8 @@ static void handleSettingsForm() {
   }
   if (!registeredCount()) h += "<p>登録した機器がありません。機器の登録は CoreS3 の画面で行います。</p>";
   h += "<h3>電力量パネルの表示</h3><select name=emode>";
-  const char *em[4] = {"1H（直近1時間）", "TOTAL（満充電からの合計）", "REMAIN（残量）", "TIME LEFT（あと何時間）"};
-  for (int k = 0; k < 4; k++)
+  const char *em[5] = {"1H（直近1時間）", "TOTAL（満充電からの合計）", "REMAIN（残量）", "TIME LEFT（あと何時間）", "時計"};
+  for (int k = 0; k < 5; k++)
     h += String("<option value=") + k + (energyMode == k ? " selected" : "") + ">" + em[k] + "</option>";
   h += "</select>";
   h += "<h3>画面の明るさ</h3><select name=bright>";
@@ -4307,6 +4320,15 @@ void loop() {
   }
   if (readBoardBattery()) requestRender();
   lightLoop();
+  if (energyMode == EM_CLOCK) {  // the clock panel: redraw when the minute turns
+    static int lastMin = -1;
+    time_t now = time(nullptr);
+    int m = (int)(now / 60);
+    if (m != lastMin) {
+      lastMin = m;
+      requestRender();
+    }
+  }
   if (errorSoundPending) {  // a switch the station didn't accept
     errorSoundPending = false;
     sndError();
