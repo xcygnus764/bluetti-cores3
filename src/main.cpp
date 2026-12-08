@@ -1950,10 +1950,93 @@ static void sndError() {  // something didn't work: low "boo"
   M5.Speaker.tone(330, 250, 0, true);
 }
 
+// ---- screen brightness: built-in light sensor (LTR-553ALS, I2C 0x23) ----
+// AUTO follows the room: dim in a dark car at night, bright in daylight.
+// The level moves a little at a time so it never jumps or flickers.
+enum BrightMode : uint8_t { BR_AUTO, BR_HIGH, BR_LOW, BR_COUNT };
+static uint8_t brightMode = BR_AUTO;
+static const uint8_t BR_FIXED_HIGH = 160, BR_FIXED_LOW = 40;
+static const uint8_t BR_AUTO_MIN = 35, BR_AUTO_MAX = 220;
+static const uint8_t LTR_ADDR = 0x23;
+static bool lightOk = false;
+static int lightRaw = -1;          // last sensor reading (visible + IR channel)
+static float lightLog = -1;        // smoothed log10 of the reading
+static uint8_t brightNow = 160;    // what the panel is set to
+
+static void saveBrightMode() {
+  Preferences p;
+  p.begin("ui", false);
+  p.putUChar("bright", brightMode);
+  p.end();
+  sdSettingsDirty = true;
+}
+static void loadBrightMode() {
+  Preferences p;
+  p.begin("ui", true);
+  brightMode = p.getUChar("bright", BR_AUTO);
+  p.end();
+  if (brightMode >= BR_COUNT) brightMode = BR_AUTO;
+}
+static const char *brightModeText() {
+  return brightMode == BR_HIGH ? "HIGH" : brightMode == BR_LOW ? "LOW" : "AUTO";
+}
+
+static void lightBegin() {
+  uint8_t id = 0;
+  if (!M5.In_I2C.readRegister(LTR_ADDR, 0x86, &id, 1, 400000)) {  // PART_ID
+    Serial.println("[light] sensor not found, brightness fixed");
+    return;
+  }
+  M5.In_I2C.writeRegister8(LTR_ADDR, 0x85, 0x03, 400000);  // 100 ms integration, every 500 ms
+  M5.In_I2C.writeRegister8(LTR_ADDR, 0x80, 0x0D, 400000);  // active, gain 8x (dark-car resolution)
+  lightOk = true;
+  Serial.printf("[light] sensor found (id 0x%02X)\n", id);
+}
+
+// target panel level for the current room light
+static uint8_t brightTarget() {
+  if (brightMode == BR_HIGH) return BR_FIXED_HIGH;
+  if (brightMode == BR_LOW) return BR_FIXED_LOW;
+  if (!lightOk || lightLog < 0) return BR_FIXED_HIGH;
+  // reading ~10 (night, interior off) -> min, ~5000 (daylight) -> max, log scale between
+  float k = (lightLog - 1.0f) / (3.7f - 1.0f);
+  k = constrain(k, 0.0f, 1.0f);
+  return (uint8_t)(BR_AUTO_MIN + k * (BR_AUTO_MAX - BR_AUTO_MIN));
+}
+
+static void applyBrightness() { M5.Display.setBrightness(screenOn ? brightNow : 0); }
+
+// called from the UI loop
+static void lightLoop() {
+  static uint32_t lastRead = 0, lastStep = 0, lastLog = 0;
+  if (lightOk && millis() - lastRead >= 500) {
+    lastRead = millis();
+    uint8_t b[4];
+    if (M5.In_I2C.readRegister(LTR_ADDR, 0x88, b, 4, 400000)) {  // CH1 low/high, CH0 low/high
+      int ch0 = b[2] | (b[3] << 8);
+      lightRaw = ch0;
+      float lg = log10f((float)ch0 + 1.0f);
+      lightLog = lightLog < 0 ? lg : lightLog + (lg - lightLog) * 0.25f;  // smooth a few seconds
+    }
+  }
+  if (millis() - lastStep < 60) return;
+  lastStep = millis();
+  uint8_t t = brightTarget();
+  if (t == brightNow) return;
+  int d = (int)t - brightNow;
+  brightNow += constrain(d, -3, 3);  // glide
+  if (screenOn) applyBrightness();
+  if (millis() - lastLog > 5000 && abs(d) <= 3) {  // log where it settled
+    lastLog = millis();
+    Serial.printf("[light] raw %d -> brightness %d (%s)\n", lightRaw, brightNow, brightModeText());
+  }
+}
+
 // ---- actions ----
 static void setScreen(bool on) {
   screenOn = on;
-  M5.Display.setBrightness(on ? 160 : 0);
+  if (on) brightNow = brightTarget();  // wake straight to the right level
+  applyBrightness();
   if (on) requestRender();
 }
 
@@ -2436,7 +2519,7 @@ static void touchKeepAwake() {  // re-run the library's own touch setup
   if (t) t->init();
 }
 
-static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-08d (register dump: D key or hold the % area 3 s)";
+static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-08f (register dump: D key or hold the % area 3 s)";
 
 static void startDump() {
   if (activeSlot < 0 || !activeLive()) {
@@ -2780,6 +2863,7 @@ static String settingsText() {
     s += "active=" + String(activeSlot + 1) + "\n";
   }
   s += "emode=" + String((int)energyMode) + "\n";
+  s += "bright=" + String((int)brightMode) + "\n";
   s += "wifi.ssid=" + wifiSsid + "\n";
   s += "wifi.pass=" + wifiPass + "\n";
   s += "wifi.on=" + String(wifiOn ? 1 : 0) + "\n";
@@ -2860,6 +2944,8 @@ static bool sdRestore() {
   }
   energyMode = constrain((int)kvGet(kv, "emode", "0").toInt(), 0, EM_COUNT - 1);
   saveEnergyMode();
+  brightMode = constrain((int)kvGet(kv, "bright", "0").toInt(), 0, BR_COUNT - 1);
+  saveBrightMode();
   if (kvGet(kv, "wifi.ssid").length()) {
     wifiSsid = kvGet(kv, "wifi.ssid");
     wifiPass = kvGet(kv, "wifi.pass");
@@ -3135,6 +3221,12 @@ static void handleSettingsForm() {
   for (int k = 0; k < 3; k++)
     h += String("<option value=") + k + (energyMode == k ? " selected" : "") + ">" + em[k] + "</option>";
   h += "</select>";
+  h += "<h3>画面の明るさ</h3><select name=bright>";
+  const char *bm[3] = {"自動（照度センサー）", "固定：明るい", "固定：暗い"};
+  for (int k = 0; k < 3; k++)
+    h += String("<option value=") + k + (brightMode == k ? " selected" : "") + ">" + bm[k] + "</option>";
+  h += "</select>";
+  if (lightOk) h += "<p class=s>今の周りの明るさ（センサー値）：" + String(lightRaw) + "　画面：" + String(brightNow) + " / 255</p>";
   h += "<h3>Wi-Fi</h3>ネットワーク名（SSID）<input name=ssid value='" + htmlEsc(wifiSsid) +
        "'>パスワード<input name=pass type=password placeholder='変えない場合は空欄'>"
        "<label><input type=checkbox name=wifion value=1" +
@@ -3177,6 +3269,10 @@ static void handleSettingsSave() {
   if (web.hasArg("emode")) {
     energyMode = constrain((int)web.arg("emode").toInt(), 0, EM_COUNT - 1);
     saveEnergyMode();
+  }
+  if (web.hasArg("bright")) {
+    brightMode = constrain((int)web.arg("bright").toInt(), 0, BR_COUNT - 1);
+    saveBrightMode();
   }
   String ss = web.arg("ssid");
   ss.trim();
@@ -3474,6 +3570,7 @@ void setup() {
   }
   loadStandby();
   loadEnergyMode();
+  loadBrightMode();
   if (restored) {
     flash = "SETTINGS RESTORED FROM SD";
     flashUntil = millis() + 5000;
@@ -3499,6 +3596,7 @@ void setup() {
   canvas.createSprite(SCR_W, SCR_H);
   loadFonts();
   readBoardBattery();
+  lightBegin();
   render();
   setScreen(true);
 
@@ -3593,6 +3691,7 @@ void loop() {
     ESP.restart();
   }
   if (readBoardBattery()) requestRender();
+  lightLoop();
   if (errorSoundPending) {  // a switch the station didn't accept
     errorSoundPending = false;
     sndError();
