@@ -425,6 +425,7 @@ struct Link {
   Bytes plainBuf;
   uint32_t nextPoll = 0, fastUntil = 0, retryAt = 0;
   uint32_t packReadAt = 0;  // last read of the pack block (6000-)
+  bool energyFromCell = false;  // energy meter fed by battery-side watts
   int failedPolls = 0;
   Status status;
   const char *conn = "SEARCHING";
@@ -752,8 +753,25 @@ static void poll(Link &L) {
       st.acIn = u16(b, 140, 146);
       {
         int li = (int)(&L - links);
-        int sb = (st.acOn == 1 ? sbAC[li] : 0) + (st.dcOn == 1 ? sbDC[li] : 0);  // standby power
-        L.energy.sample(st.acIn + st.dcIn, st.acOut + st.dcOut + sb, millis());
+        // Energy meter: count what actually goes into / out of the battery
+        // (registers 100 x 101, the station's 103 says which way), so the
+        // standby draw and the inverter's loss are included by themselves.
+        // Stations that don't give these fall back to the port watts plus
+        // the standby setting.
+        bool cell = st.packV100 > 0 && st.packI >= 0 && st.chgState >= 0 && st.chgState <= 2;
+        if (cell != L.energyFromCell) {
+          L.energyFromCell = cell;
+          Serial.printf("[energy No.%d] counting %s\n", li + 1,
+                        cell ? "battery-side watts (V x A)" : "port watts + standby setting");
+        }
+        if (cell) {
+          int bw = (int)(st.packV100 / 100.0f * st.packI / 10.0f + 0.5f);
+          if (st.chgState == 1) L.energy.sample(bw, 0, millis());  // charging
+          else L.energy.sample(0, bw, millis());                    // discharging or idle draw
+        } else {
+          int sb = (st.acOn == 1 ? sbAC[li] : 0) + (st.dcOn == 1 ? sbDC[li] : 0);  // standby power
+          L.energy.sample(st.acIn + st.dcIn, st.acOut + st.dcOut + sb, millis());
+        }
         Energy &E = L.energy;
         if (E.remValid) E.remWh = constrain(E.remWh, 0.0f, (float)capWh[li]);
       }
@@ -1533,15 +1551,23 @@ static TimeLeft timeLeft(int i) {
   }
   return t;
 }
-static String hmText(float h) {  // 6.33 -> "6:20"
-  if (h >= 100) return ">99";
+static String hmText(float h) {  // 6.33 -> "6:20", 41.5 -> "1d 17" (days and hours, unit h)
+  if (h >= 24) {
+    int hh = (int)(h + 0.5f);
+    if (hh >= 100 * 24) return ">99d";
+    return String(hh / 24) + "d " + String(hh % 24);
+  }
   int m = (int)(h * 60 + 0.5f);
   char b[12];
   snprintf(b, sizeof b, "%d:%02d", m / 60, m % 60);
   return b;
 }
-static String hmSpeech(float h) {  // 6.33 -> "6 時間 20 分"
-  if (h >= 100) return "100 時間以上";
+static String hmSpeech(float h) {  // 6.33 -> "6 時間 20 分", 41.5 -> "1 日 18 時間"
+  if (h >= 24) {
+    int hh = (int)(h + 0.5f);
+    if (hh >= 100 * 24) return "100 日以上";
+    return String(hh / 24) + " 日" + (hh % 24 ? " " + String(hh % 24) + " 時間" : String(""));
+  }
   int m = (int)(h * 60 + 0.5f);
   if (m < 60) return String(m) + " 分";
   return String(m / 60) + " 時間" + (m % 60 ? " " + String(m % 60) + " 分" : String(""));
@@ -1622,6 +1648,7 @@ static void drawEnergy(int x) {
     unit[1] = "W";
     if (t.ok) {
       num[0] = t.idle && !t.station ? String("--") : hmText(t.hours);
+      if (num[0].endsWith("d")) unit[0] = "";  // ">99d" needs no unit
       num[1] = String((int)(fabsf(t.netW) + 0.5f));
       bright[0] = !t.idle;
       bright[1] = true;
@@ -2682,7 +2709,7 @@ static void touchKeepAwake() {  // re-run the library's own touch setup
   if (t) t->init();
 }
 
-static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-09c (register dump: D key or hold the % area 3 s)";
+static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-09e (register dump: D key or hold the % area 3 s)";
 
 static void startDump() {
   if (activeSlot < 0 || !activeLive()) {
