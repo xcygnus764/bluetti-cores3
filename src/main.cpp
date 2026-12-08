@@ -23,6 +23,12 @@
 #include <M5Unified.h>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
+#include <SPI.h>
+#include <SD.h>
+#include <esp_sntp.h>
+#include <algorithm>
+#include <time.h>
+#include <sys/time.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
@@ -76,7 +82,7 @@ struct Lock {
 static volatile bool needRender = true;
 static void requestRender() { needRender = true; }
 static volatile bool listOpen = false;  // station list screen is shown
-enum ListPage : uint8_t { PAGE_REG, PAGE_NEAR, PAGE_WIFI };
+enum ListPage : uint8_t { PAGE_REG, PAGE_NEAR, PAGE_WIFI, PAGE_SD };
 static volatile ListPage listPage = PAGE_REG;  // registered No.1-4 / nearby stations
 
 struct Status {
@@ -127,6 +133,9 @@ static uint32_t capDefaultFor(const String &name) {  // known models
   return 0;
 }
 
+// a setting / the energy meters changed: the SD card copy is rewritten from the UI loop
+static volatile bool sdSettingsDirty = false, sdEnergyDirty = false;
+
 static void saveStandby(int i) {
   Preferences p;
   p.begin("standby", false);
@@ -137,6 +146,7 @@ static void saveStandby(int i) {
   k[0] = 'c';
   p.putUInt(k, capWh[i]);
   p.end();
+  sdSettingsDirty = true;
 }
 
 static void loadStandby() {
@@ -184,6 +194,35 @@ static void saveWifi() {
   p.putString("pass", wifiPass);
   p.putBool("on", wifiOn);
   p.end();
+  sdSettingsDirty = true;
+}
+
+// iCloud share links of iPhone shortcuts, offered on http://bluetti.local/shortcuts
+static const int SC_MAX = 6;
+// the standard "電源" voice shortcut (always offered on the shortcuts page)
+static const char *SC_DEFAULT_NAME = "電源（音声操作）";
+static const char *SC_DEFAULT_URL = "https://www.icloud.com/shortcuts/8c1cdf497e0949328f3370f88861e1ef";
+static String scName[SC_MAX], scUrl[SC_MAX];
+static void saveShortcuts() {
+  Preferences p;
+  p.begin("shortcut", false);
+  for (int k = 0; k < SC_MAX; k++) {
+    String n = String(k);
+    p.putString(("n" + n).c_str(), scName[k]);
+    p.putString(("u" + n).c_str(), scUrl[k]);
+  }
+  p.end();
+  sdSettingsDirty = true;
+}
+static void loadShortcuts() {
+  Preferences p;
+  p.begin("shortcut", true);
+  for (int k = 0; k < SC_MAX; k++) {
+    String n = String(k);
+    scName[k] = p.getString(("n" + n).c_str(), "");
+    scUrl[k] = p.getString(("u" + n).c_str(), "");
+  }
+  p.end();
 }
 static bool wifiConnected() { return WiFi.status() == WL_CONNECTED; }
 static const char *wifiStateText() {
@@ -203,6 +242,7 @@ static void saveSlots() {
   }
   prefs.putUChar("act", (uint8_t)(activeSlot + 1));
   prefs.end();
+  sdSettingsDirty = true;
 }
 
 static void loadSlots() {
@@ -405,6 +445,7 @@ static void saveEnergy(int i) {
   p.putFloat(("r" + k).c_str(), rem);
   p.putInt(("f" + k).c_str(), remFlags);
   p.end();
+  sdEnergyDirty = true;
 }
 
 static void loadEnergy(int i) {
@@ -1319,7 +1360,18 @@ static void drawMainHeader() {
   canvas.setTextColor(col);
   canvas.setTextDatum(textdatum_t::middle_right);
   canvas.drawString(msg, 250, 16);
-  canvas.fillCircle(250 - canvas.textWidth(msg) - 8, 16, 3, col);
+  int dotX = 250 - canvas.textWidth(msg) - 8;
+  canvas.fillCircle(dotX, 16, 3, col);  // Bluetooth link
+
+  // Wi-Fi fan to the left of the Bluetooth dot: green = connected,
+  // amber = connecting, blue = setup access point. Hidden when Wi-Fi is off.
+  if (wifiOn || wifiSetup) {
+    uint16_t wc = wifiConnected() ? C_GREEN : wifiSetup ? C_BLUE : C_AMBER;
+    int wx = dotX - 16, wy = 21;  // the fan's point
+    canvas.fillCircle(wx, wy - 1, 1, wc);
+    canvas.fillArc(wx, wy, 5, 4, 225, 315, wc);
+    canvas.fillArc(wx, wy, 9, 8, 225, 315, wc);
+  }
 }
 
 // One column card: input watts on top, output watts below.
@@ -1375,6 +1427,7 @@ static void saveEnergyMode() {
   p.begin("ui", false);
   p.putUChar("emode", energyMode);
   p.end();
+  sdSettingsDirty = true;
 }
 static void loadEnergyMode() {
   Preferences p;
@@ -1643,8 +1696,11 @@ static void renderNearby() {
 }
 
 // Wi-Fi page: state, address, setup access point, on/off
+static const Rect R_SD_BTN = {164, 4, 76, 28};  // Wi-Fi page: SD card page
+
 static void renderWifi() {
   drawListHeader("WI-FI", nullptr);
+  drawHeaderButton(R_SD_BTN, "SD", C_OFF, C_TEXT);
   drawHeaderButton(R_DONE, "BACK", C_OFF, C_TEXT);
   drawListFlash();
   canvas.fillRoundRect(6, 40, 308, 142, 8, C_CARD);
@@ -1678,9 +1734,16 @@ static void renderWifi() {
                    wifiOn ? C_BG : (canOn ? C_TEXT : C_SUB));
 }
 
+static void renderSd();
+static void sdPageTap(int x, int y);
+static void sdUpdateSpace();
+static bool sdMount(bool formatIfUnreadable);
+static bool sdOk = false;  // microSD card mounted
+
 static void renderList() {
   Lock l;
-  if (listPage == PAGE_WIFI) renderWifi();
+  if (listPage == PAGE_SD) renderSd();
+  else if (listPage == PAGE_WIFI) renderWifi();
   else if (listPage == PAGE_NEAR) renderNearby();
   else renderRegistered();
 }
@@ -1945,14 +2008,14 @@ static int webSlot() {  // ?st=N, else the station on screen
   return activeSlot;
 }
 
-static String stationName(int i) { return String(i + 1) + "番 " + deviceLabel(slots[i]); }
+static String stationName(int i) { return String(i + 1) + "号機 " + deviceLabel(slots[i]); }
 
 static void webText(int code, const String &t) { web.send(code, "text/plain; charset=utf-8", t); }
 
 // switch AC or DC of slot i to target; returns the sentence to speak
 static String setOutput(int i, bool ac, int target, bool confirmed) {
   Lock l;
-  if (i == -2) return "その番号の機器は登録されていません";
+  if (i == -2) return "その号機は登録されていません";
   if (i < 0) return "機器が登録されていません";
   Link &L = links[i];
   const char *what = ac ? "AC" : "DC";
@@ -1979,7 +2042,7 @@ static String setOutput(int i, bool ac, int target, bool confirmed) {
 
 static String sayStatus(int i) {
   Lock l;
-  if (i == -2) return "その番号の機器は登録されていません";
+  if (i == -2) return "その号機は登録されていません";
   if (i < 0) return "機器が登録されていません";
   Link &L = links[i];
   if (L.st != Link::Live || !L.status.valid) return stationName(i) + " に接続していません";
@@ -2029,6 +2092,9 @@ static const char *PAGE_HEAD =
     "a.b,button{display:block;width:100%;padding:16px;margin:8px 0;border:0;border-radius:10px;"
     "background:#2f6fd6;color:#fff;font-size:18px;text-align:center;text-decoration:none}"
     "a.off{background:#5d6b7c}input{width:100%;padding:12px;font-size:16px;margin:4px 0 12px;box-sizing:border-box}"
+    "button.off{background:#5d6b7c}select{width:100%;padding:12px;font-size:16px;margin:4px 0 12px}"
+    "label{display:block;margin:4px 0 12px}label input{width:auto}a{color:#8fb8ff}.s{color:#9aa7b6;font-size:14px}"
+    "code{background:#263241;padding:1px 4px;border-radius:4px}h3{margin-top:24px}"
     "p{line-height:1.6}</style></head><body>";
 
 static void handleRoot() {
@@ -2048,7 +2114,9 @@ static void handleRoot() {
     h += "<a class='b off' href='/api/dc?on=0&confirm=1" + q +
          "' onclick=\"return confirm('DC をオフにしますか？')\">DC オフ</a>";
   }
-  h += "<p><a href='/'>更新</a> ・ <a href='/wifi'>Wi-Fi 設定</a></p></body></html>";
+  h += "<p><a href='/'>更新</a> ・ <a href='/settings'>設定</a> ・ <a href='/sd'>SDとログ</a> ・ "
+       "<a href='/shortcuts'>ショートカット</a> ・ <a href='/wifi'>Wi-Fi 設定</a></p>"
+       "<script>fetch('/api/time?epoch='+Math.floor(Date.now()/1000))</script></body></html>";
   web.send(200, "text/html; charset=utf-8", h);
 }
 
@@ -2081,6 +2149,8 @@ static void handleWifiSave() {
   wifiApplyAt = millis() + 1500;  // leave setup mode after the page has been sent
 }
 
+static void sdWebRoutes();
+
 static void webBegin() {
   if (webStarted) return;
   web.on("/", handleRoot);
@@ -2090,6 +2160,7 @@ static void webBegin() {
   web.on("/api/dc", [] { handleSwitch(false); });
   web.on("/api/say", [] { webText(200, sayStatus(webSlot())); });
   web.on("/api/status", [] { web.send(200, "application/json", statusJson(webSlot())); });
+  sdWebRoutes();
   web.onNotFound([] { webText(404, "not found"); });
   web.begin();
   webStarted = true;
@@ -2133,12 +2204,29 @@ static void wifiLoop() {
     lastWifiStatus = ws;
     if (ws == WL_CONNECTED) {
       Serial.printf("[wifi] connected, http://%s/  (http://%s.local/)\n", WiFi.localIP().toString().c_str(), MDNS_NAME);
+      configTzTime("JST-9", "ntp.nict.jp", "pool.ntp.org");  // clock from the network (kept in the RTC)
       if (!mdnsStarted && MDNS.begin(MDNS_NAME)) {
         MDNS.addService("http", "tcp", 80);
         mdnsStarted = true;
       }
     }
+    if (ws != WL_CONNECTED) Serial.printf("[wifi] link lost (status %d)\n", (int)ws);
     requestRender();
+  }
+  // Watchdog: the built-in auto-reconnect sometimes stalls and the screen stays
+  // on "connecting". If the link is down for 20 s, restart the connection
+  // ourselves, then again every 30 s until it comes back.
+  static uint32_t lostAt = 0, kickAt = 0;
+  if (ws == WL_CONNECTED || wifiSetup || !wifiOn || !wifiSsid.length()) {
+    lostAt = 0;
+  } else if (!lostAt) {
+    lostAt = millis();
+  } else if (millis() - lostAt > 20000 && millis() - kickAt > 30000) {
+    kickAt = millis();
+    Serial.printf("[wifi] still down after %lus, reconnecting to %s\n",
+                  (unsigned long)((millis() - lostAt) / 1000), wifiSsid.c_str());
+    WiFi.disconnect(false);
+    WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
   }
 }
 
@@ -2212,7 +2300,18 @@ static void wifiApply();
 
 static void listTap(int x, int y) {
   Lock l;
+  if (listPage == PAGE_SD) {
+    sdPageTap(x, y);
+    return;
+  }
   if (listPage == PAGE_WIFI) {
+    if (R_SD_BTN.hit(x, y)) {
+      sndTap();
+      if (!sdOk) sdMount(false);  // a card put in since boot
+      sdUpdateSpace();
+      showPage(PAGE_SD);
+      return;
+    }
     if (R_DONE.hit(x, y)) {  // BACK
       sndTap();
       showPage(PAGE_REG);
@@ -2337,7 +2436,7 @@ static void touchKeepAwake() {  // re-run the library's own touch setup
   if (t) t->init();
 }
 
-static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-07m (register dump: D key or hold the % area 3 s)";
+static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-08d (register dump: D key or hold the % area 3 s)";
 
 static void startDump() {
   if (activeSlot < 0 || !activeLive()) {
@@ -2513,6 +2612,837 @@ static void handleInput() {
   updateDcHold();
 }
 
+static uint32_t restartAt = 0;  // reboot after a restore (once the answer has been sent)
+
+// ======================================================================
+// microSD card: settings backup, energy backup, data log, clock
+// ----------------------------------------------------------------------
+// Files on the card (FAT32):
+//   /bluetti/settings.txt       every setting as key=value lines (rewritten a
+//                               moment after any setting changes; editable on a PC)
+//   /bluetti/energy.txt         energy meters (rewritten with the 5-minute save)
+//   /bluetti/log/YYYYMMDD.csv   one line per connected station per minute
+// When the flash has no registered station (new chip, or the installer was
+// used) and the card holds settings.txt, everything is restored at boot.
+// All card access happens on the UI loop (same task as the display, which
+// shares the SPI bus with the card).
+// ======================================================================
+static const int SD_CS = 4;
+static const char *SD_DIR = "/bluetti";
+static const char *SD_SETTINGS = "/bluetti/settings.txt";
+static const char *SD_ENERGY = "/bluetti/energy.txt";
+static const char *SD_LOGDIR = "/bluetti/log";
+static const uint32_t LOG_INTERVAL_MS = 60000;
+static const uint32_t SD_RETRY_MS = 300000;  // no card: look again every 5 min (or when an SD page is opened)
+static String sdLastBackup = "-";
+static uint32_t sdDirtySince = 0;
+static volatile bool ntpSynced = false;  // set by the SNTP callback
+
+// ---- clock (RTC on the CoreS3 keeps time while powered off) ----
+static bool clockValid() { return time(nullptr) > 1700000000; }
+
+static String clockText(const char *fmt = "%Y-%m-%d %H:%M") {
+  if (!clockValid()) return "-";
+  time_t e = time(nullptr);
+  tm t;
+  localtime_r(&e, &t);
+  char b[32];
+  strftime(b, sizeof b, fmt, &t);
+  return b;
+}
+
+static void clockFromRtc() {
+  setenv("TZ", "JST-9", 1);
+  tzset();
+  if (!M5.Rtc.isEnabled()) return;
+  auto dt = M5.Rtc.getDateTime();
+  if (dt.date.year < 2024) {
+    Serial.println("[time] RTC not set yet");
+    return;
+  }
+  tm t = {};
+  t.tm_year = dt.date.year - 1900;
+  t.tm_mon = dt.date.month - 1;
+  t.tm_mday = dt.date.date;
+  t.tm_hour = dt.time.hours;
+  t.tm_min = dt.time.minutes;
+  t.tm_sec = dt.time.seconds;
+  time_t e = mktime(&t);
+  timeval tv = {e, 0};
+  settimeofday(&tv, nullptr);
+  Serial.printf("[time] from RTC: %s\n", clockText("%Y-%m-%d %H:%M:%S").c_str());
+}
+
+static void clockToRtc() {
+  if (!clockValid() || !M5.Rtc.isEnabled()) return;
+  time_t e = time(nullptr);
+  tm t;
+  localtime_r(&e, &t);
+  m5::rtc_datetime_t dt;
+  dt.date.year = t.tm_year + 1900;
+  dt.date.month = t.tm_mon + 1;
+  dt.date.date = t.tm_mday;
+  dt.date.weekDay = t.tm_wday;
+  dt.time.hours = t.tm_hour;
+  dt.time.minutes = t.tm_min;
+  dt.time.seconds = t.tm_sec;
+  M5.Rtc.setDateTime(dt);
+}
+
+static void clockSet(time_t e, const char *from) {
+  if (e < 1700000000) return;
+  timeval tv = {e, 0};
+  settimeofday(&tv, nullptr);
+  clockToRtc();
+  Serial.printf("[time] set from %s: %s\n", from, clockText("%Y-%m-%d %H:%M:%S").c_str());
+}
+
+static void onNtpSync(struct timeval *) { ntpSynced = true; }
+
+// ---- card ----
+static void sdFail(const char *what) {
+  Serial.printf("[sd] %s failed, card released\n", what);
+  sdOk = false;
+  SD.end();
+}
+
+static bool sdMount(bool formatIfUnreadable) {
+  SPI.begin(36, 35, 37, SD_CS);
+  sdOk = SD.begin(SD_CS, SPI, 25000000, "/sd", 5, formatIfUnreadable);
+  if (sdOk && SD.cardType() == CARD_NONE) {
+    SD.end();
+    sdOk = false;
+  }
+  if (sdOk) {
+    SD.mkdir(SD_DIR);
+    SD.mkdir(SD_LOGDIR);
+  }
+  Serial.printf("[sd] %s\n", sdOk ? "card ready" : "no card");
+  return sdOk;
+}
+
+static bool sdWriteFile(const char *path, const String &text) {
+  if (!sdOk) return false;
+  String tmp = String(path) + ".tmp";
+  File f = SD.open(tmp.c_str(), FILE_WRITE);
+  if (!f) {
+    sdFail("write");
+    return false;
+  }
+  f.print(text);
+  f.close();
+  SD.remove(path);
+  SD.rename(tmp.c_str(), path);
+  return true;
+}
+
+struct KV {
+  String k, v;
+};
+
+static bool sdReadKV(const char *path, std::vector<KV> &out) {
+  out.clear();
+  if (!sdOk || !SD.exists(path)) return false;
+  File f = SD.open(path, FILE_READ);
+  if (!f) return false;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (!line.length() || line[0] == '#') continue;
+    int eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    out.push_back({line.substring(0, eq), line.substring(eq + 1)});
+  }
+  f.close();
+  return true;
+}
+
+static String kvGet(const std::vector<KV> &v, const String &k, const String &def = "") {
+  for (auto &e : v)
+    if (e.k == k) return e.v;
+  return def;
+}
+
+static String settingsText() {
+  String s = "# BLUETTI CoreS3 settings - written automatically, can be edited on a PC\n";
+  s += "# " + clockText("%Y-%m-%d %H:%M:%S") + "\nversion=1\n";
+  {
+    Lock l;
+    for (int i = 0; i < MAX_SLOTS; i++) {
+      String p = "slot" + String(i + 1) + ".";
+      s += p + "addr=" + slots[i].addr + "\n";
+      s += p + "type=" + String((int)slots[i].type) + "\n";
+      s += p + "name=" + slots[i].name + "\n";
+      s += p + "cap=" + String(capWh[i]) + "\n";
+      s += p + "sbac=" + String((int)sbAC[i]) + "\n";
+      s += p + "sbdc=" + String((int)sbDC[i]) + "\n";
+    }
+    s += "active=" + String(activeSlot + 1) + "\n";
+  }
+  s += "emode=" + String((int)energyMode) + "\n";
+  s += "wifi.ssid=" + wifiSsid + "\n";
+  s += "wifi.pass=" + wifiPass + "\n";
+  s += "wifi.on=" + String(wifiOn ? 1 : 0) + "\n";
+  for (int k = 0; k < SC_MAX; k++) {
+    if (!scUrl[k].length()) continue;
+    s += "shortcut" + String(k + 1) + ".name=" + scName[k] + "\n";
+    s += "shortcut" + String(k + 1) + ".url=" + scUrl[k] + "\n";
+  }
+  return s;
+}
+
+static String energyText() {
+  String s = "# BLUETTI CoreS3 energy meters - written automatically\n";
+  Lock l;
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    const Energy &E = links[i].energy;
+    String p = "slot" + String(i + 1) + ".";
+    s += p + "addr=" + links[i].dev.addr + "\n";
+    s += p + "in=" + String(E.inWh, 2) + "\n";
+    s += p + "out=" + String(E.outWh, 2) + "\n";
+    s += p + "soc=" + String(E.lastSoc) + "\n";
+    s += p + "rem=" + String(E.remWh, 2) + "\n";
+    s += p + "flags=" + String((E.remValid ? 1 : 0) | (E.remEst ? 2 : 0)) + "\n";
+  }
+  return s;
+}
+
+// write whatever changed (settings: 2 s after the last change)
+static void sdFlush(bool now = false) {
+  if (!sdOk) return;
+  if (sdSettingsDirty) {
+    if (!sdDirtySince) sdDirtySince = millis();
+    if (now || millis() - sdDirtySince > 2000) {
+      sdSettingsDirty = false;
+      sdDirtySince = 0;
+      if (sdWriteFile(SD_SETTINGS, settingsText())) {
+        sdLastBackup = clockText("%m/%d %H:%M");
+        if (sdLastBackup == "-") sdLastBackup = "OK";
+        Serial.println("[sd] settings saved");
+      }
+    }
+  }
+  if (sdEnergyDirty) {
+    sdEnergyDirty = false;
+    sdWriteFile(SD_ENERGY, energyText());
+  }
+}
+
+static bool sdHasSettings() {
+  std::vector<KV> kv;
+  if (!sdReadKV(SD_SETTINGS, kv)) return false;
+  for (int i = 0; i < MAX_SLOTS; i++)
+    if (kvGet(kv, "slot" + String(i + 1) + ".addr").length()) return true;
+  return false;
+}
+
+// card -> flash. Returns false if the card has no settings.
+static bool sdRestore() {
+  std::vector<KV> kv;
+  if (!sdReadKV(SD_SETTINGS, kv)) return false;
+  {
+    Lock l;
+    for (int i = 0; i < MAX_SLOTS; i++) {
+      String p = "slot" + String(i + 1) + ".";
+      slots[i] = Device();
+      slots[i].addr = kvGet(kv, p + "addr");
+      slots[i].type = kvGet(kv, p + "type", "0").toInt();
+      slots[i].name = kvGet(kv, p + "name");
+      String cap = kvGet(kv, p + "cap");
+      capWh[i] = cap.length() ? (uint32_t)cap.toInt() : capDefaultFor(slots[i].name);
+      sbAC[i] = constrain((int)kvGet(kv, p + "sbac", String(SB_AC_DEFAULT)).toInt(), 0, (int)SB_MAX);
+      sbDC[i] = constrain((int)kvGet(kv, p + "sbdc", String(SB_DC_DEFAULT)).toInt(), 0, (int)SB_MAX);
+    }
+    activeSlot = kvGet(kv, "active", "0").toInt() - 1;
+    if (activeSlot < 0 || activeSlot >= MAX_SLOTS || !slots[activeSlot].valid()) activeSlot = nextSlot(-1);
+    saveSlots();
+    for (int i = 0; i < MAX_SLOTS; i++) saveStandby(i);
+  }
+  energyMode = constrain((int)kvGet(kv, "emode", "0").toInt(), 0, EM_COUNT - 1);
+  saveEnergyMode();
+  if (kvGet(kv, "wifi.ssid").length()) {
+    wifiSsid = kvGet(kv, "wifi.ssid");
+    wifiPass = kvGet(kv, "wifi.pass");
+    wifiOn = kvGet(kv, "wifi.on", "0") == "1";
+    saveWifi();
+  }
+  for (int k = 0; k < SC_MAX; k++) {
+    scName[k] = kvGet(kv, "shortcut" + String(k + 1) + ".name");
+    scUrl[k] = kvGet(kv, "shortcut" + String(k + 1) + ".url");
+  }
+  saveShortcuts();
+
+  // energy meters: straight into the flash area the BLE side loads from
+  std::vector<KV> ev;
+  if (sdReadKV(SD_ENERGY, ev)) {
+    Preferences p;
+    p.begin("energy", false);
+    for (int i = 0; i < MAX_SLOTS; i++) {
+      String s = "slot" + String(i + 1) + ".", k = String(i);
+      String addr = kvGet(ev, s + "addr");
+      if (!addr.length() || addr != slots[i].addr) continue;
+      p.putString(("a" + k).c_str(), addr);
+      p.putFloat(("i" + k).c_str(), kvGet(ev, s + "in", "0").toFloat());
+      p.putFloat(("o" + k).c_str(), kvGet(ev, s + "out", "0").toFloat());
+      p.putInt(("s" + k).c_str(), kvGet(ev, s + "soc", "-1").toInt());
+      p.putFloat(("r" + k).c_str(), kvGet(ev, s + "rem", "0").toFloat());
+      p.putInt(("f" + k).c_str(), kvGet(ev, s + "flags", "0").toInt());
+    }
+    p.end();
+  }
+  sdSettingsDirty = false;  // the card already says this
+  Serial.println("[sd] settings restored from the card");
+  return true;
+}
+
+// everything on the card is deleted (a readable card keeps its FAT32 format);
+// a card that can't be read at all is formatted as FAT
+static bool sdFormat() {
+  if (sdOk) {
+    for (int pass = 0; pass < 8; pass++) {  // delete the deepest entries first, folder by folder
+      std::vector<String> files, dirs;
+      std::vector<String> todo = {"/"};
+      while (!todo.empty()) {
+        String d = todo.back();
+        todo.pop_back();
+        File dir = SD.open(d.c_str());
+        if (!dir) continue;
+        File e;
+        while ((e = dir.openNextFile())) {
+          String p = e.path();
+          if (e.isDirectory()) {
+            dirs.push_back(p);
+            todo.push_back(p);
+          } else {
+            files.push_back(p);
+          }
+          e.close();
+          esp_task_wdt_reset();
+        }
+        dir.close();
+      }
+      if (files.empty() && dirs.empty()) break;
+      for (auto &f : files) SD.remove(f.c_str());
+      for (int i = (int)dirs.size() - 1; i >= 0; i--) SD.rmdir(dirs[i].c_str());
+    }
+  } else {
+    SD.end();
+    sdMount(true);
+  }
+  if (!sdOk) return false;
+  SD.mkdir(SD_DIR);
+  SD.mkdir(SD_LOGDIR);
+  sdSettingsDirty = sdEnergyDirty = true;  // write the current settings straight back
+  sdFlush(true);
+  sdUpdateSpace();
+  Serial.println("[sd] card cleared");
+  return true;
+}
+
+// free-space figures can take a while on a big card: worked out on demand, then cached
+static String sdSpace = "-";
+static void sdUpdateSpace() {
+  if (!sdOk) {
+    sdSpace = "-";
+    return;
+  }
+  uint64_t used = SD.usedBytes() / (1024 * 1024), total = SD.totalBytes() / (1024 * 1024);
+  sdSpace = String((unsigned long)used) + " / " + String((unsigned long)total) + " MB";
+}
+static String sdSpaceText() { return sdSpace; }
+
+// one line per connected station each minute
+static void sdLogTick() {
+  static uint32_t last = 0;
+  if (millis() - last < LOG_INTERVAL_MS) return;
+  last = millis();
+  if (!sdOk) return;
+  String lines;
+  {
+    Lock l;
+    String t = clockValid() ? clockText("%Y-%m-%d %H:%M:%S") : String("");
+    for (int i = 0; i < MAX_SLOTS; i++) {
+      Link &L = links[i];
+      if (L.st != Link::Live || !L.status.valid) continue;
+      const Status &st = L.status;
+      const Energy &E = L.energy;
+      char b[200];
+      snprintf(b, sizeof b, "%s,%lu,%d,%s,%s,%d,%d,%d,%d,%d,%d,%d,%.0f,%.1f\n", t.c_str(),
+               (unsigned long)(millis() / 60000), i + 1, deviceLabel(slots[i]).c_str(), slots[i].addr.c_str(), st.soc,
+               st.acIn, st.acOut, st.dcIn, st.dcOut, st.acOn, st.dcOn, E.remValid ? E.remWh : -1.0f,
+               (E.remValid && capWh[i]) ? E.remWh * 100.0f / capWh[i] : -1.0f);
+      lines += b;
+    }
+  }
+  if (!lines.length()) return;
+  String fn = String(SD_LOGDIR) + "/" + (clockValid() ? clockText("%Y%m%d") : String("notime")) + ".csv";
+  bool isNew = !SD.exists(fn.c_str());
+  File f = SD.open(fn.c_str(), FILE_APPEND);
+  if (!f) {
+    sdFail("log");
+    return;
+  }
+  if (isNew)
+    f.print("time,uptime_min,station,model,address,soc,ac_in_w,ac_out_w,dc_in_w,dc_out_w,ac_on,dc_on,remain_wh,calc_pct\n");
+  f.print(lines);
+  f.close();
+}
+
+static void sdLoop() {
+  static uint32_t lastTry = 0;
+  if (!sdOk && millis() - lastTry > SD_RETRY_MS) {  // card put in later
+    lastTry = millis();
+    if (sdMount(false)) {
+      sdSettingsDirty = sdEnergyDirty = true;
+      requestRender();
+    }
+  }
+  if (ntpSynced) {  // network time arrived: keep it in the RTC too
+    ntpSynced = false;
+    clockToRtc();
+    Serial.printf("[time] from the network: %s\n", clockText("%Y-%m-%d %H:%M:%S").c_str());
+  }
+  sdFlush();
+  sdLogTick();
+}
+
+// ---- device screen: SD page (WI-FI page > SD) ----
+static const Rect R_SD_BACKUP = {6, 190, 98, 44}, R_SD_RESTORE = {111, 190, 98, 44}, R_SD_FORMAT = {216, 190, 98, 44};
+static int sdConfirm = 0;  // 1 = restore, 2 = format: waiting for the second tap
+static uint32_t sdConfirmUntil = 0;
+
+static void renderSd() {
+  drawListHeader("SD CARD", nullptr);
+  drawHeaderButton(R_DONE, "BACK", C_OFF, C_TEXT);
+  drawListFlash();
+  canvas.fillRoundRect(6, 40, 308, 142, 8, C_CARD);
+  String rows[5][2] = {{"CARD", sdOk ? "READY" : "NONE"},
+                       {"SPACE", sdSpaceText()},
+                       {"CLOCK", clockText()},
+                       {"BACKUP", sdOk ? sdLastBackup : String("-")},
+                       {"LOG", sdOk ? String("EVERY 1 MIN") : String("-")}};
+  for (int i = 0; i < 5; i++) {
+    int y = 56 + i * 26;
+    canvas.setFont(&fLbl.font);
+    canvas.setTextColor(C_SUB);
+    canvas.setTextDatum(textdatum_t::middle_left);
+    canvas.drawString(rows[i][0], 16, y);
+    canvas.setFont(&fHdr.font);
+    canvas.setTextColor(i == 0 && sdOk ? C_GREEN : C_TEXT);
+    canvas.drawString(rows[i][1], 110, y);
+  }
+  bool armed = millis() < sdConfirmUntil;
+  canvas.setFont(&fHdr.font);
+  drawHeaderButton(R_SD_BACKUP, "BACKUP", sdOk ? C_BLUE : C_OFF, sdOk ? C_TEXT : C_SUB);
+  drawHeaderButton(R_SD_RESTORE, armed && sdConfirm == 1 ? "OK?" : "RESTORE", armed && sdConfirm == 1 ? C_AMBER : C_OFF,
+                   sdOk ? C_TEXT : C_SUB);
+  drawHeaderButton(R_SD_FORMAT, armed && sdConfirm == 2 ? "OK?" : "FORMAT", armed && sdConfirm == 2 ? C_RED : C_OFF,
+                   C_TEXT);
+}
+
+static void sdPageTap(int x, int y) {
+  bool armed = millis() < sdConfirmUntil;
+  if (R_DONE.hit(x, y)) {
+    sndTap();
+    sdConfirm = 0;
+    showPage(PAGE_WIFI);
+    return;
+  }
+  if (R_SD_BACKUP.hit(x, y)) {
+    if (!sdOk) {
+      sndError();
+      flash = "NO SD CARD";
+    } else {
+      sndTap();
+      sdSettingsDirty = sdEnergyDirty = true;
+      sdFlush(true);
+      flash = sdOk ? "BACKED UP" : "SD WRITE FAILED";
+    }
+  } else if (R_SD_RESTORE.hit(x, y)) {
+    if (!sdOk || !sdHasSettings()) {
+      sndError();
+      flash = "NO BACKUP ON SD";
+    } else if (armed && sdConfirm == 1) {
+      sndTap();
+      sdRestore();
+      flash = "RESTORED: RESTARTING";
+      restartAt = millis() + 1500;
+    } else {
+      sndTap();
+      sdConfirm = 1;
+      sdConfirmUntil = millis() + 3000;
+      flash = "TAP OK? TO RESTORE";
+    }
+  } else if (R_SD_FORMAT.hit(x, y)) {
+    if (armed && sdConfirm == 2) {
+      sndTap();
+      flash = sdFormat() ? "SD CLEARED" : "FORMAT FAILED";
+      sdConfirm = 0;
+    } else {
+      sndTap();
+      sdConfirm = 2;
+      sdConfirmUntil = millis() + 3000;
+      flash = "TAP OK? TO ERASE SD";
+    }
+  } else {
+    return;
+  }
+  flashUntil = millis() + 3000;
+  requestRender();
+}
+
+// ---- web pages for settings, SD and shortcuts ----
+static String htmlEsc(const String &s) {
+  String o;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '&') o += "&amp;";
+    else if (c == '<') o += "&lt;";
+    else if (c == '>') o += "&gt;";
+    else if (c == '\'') o += "&#39;";
+    else if (c == '"') o += "&quot;";
+    else o += c;
+  }
+  return o;
+}
+
+static void sendPage(const String &body) {
+  String h = PAGE_HEAD;
+  h += body;
+  h += "<p><a href='/'>操作</a> ・ <a href='/settings'>設定</a> ・ <a href='/sd'>SDとログ</a> ・ "
+       "<a href='/shortcuts'>ショートカット</a></p></body></html>";
+  web.send(200, "text/html; charset=utf-8", h);
+}
+
+static void handleSettingsForm() {
+  String h = "<h2>設定</h2><form method=post action=/settings>";
+  {
+    Lock l;
+    for (int i = 0; i < MAX_SLOTS; i++) {
+      if (!slots[i].valid()) continue;
+      String n = String(i + 1);
+      h += "<h3>" + n + "番 " + htmlEsc(deviceLabel(slots[i])) + "</h3><p class=s>" + slots[i].addr + "</p>";
+      h += "定格容量（Wh）<input name=cap" + n + " type=number min=0 max=99999 value='" + String(capWh[i]) + "'>";
+      h += "AC 待機電力（W）<input name=sbac" + n + " type=number min=0 max=99 value='" + String((int)sbAC[i]) + "'>";
+      h += "DC 待機電力（W）<input name=sbdc" + n + " type=number min=0 max=99 value='" + String((int)sbDC[i]) + "'>";
+      h += String("<label><input type=radio name=active value=") + n + (i == activeSlot ? " checked" : "") +
+           "> 画面に表示する</label>";
+    }
+  }
+  if (!registeredCount()) h += "<p>登録した機器がありません。機器の登録は CoreS3 の画面で行います。</p>";
+  h += "<h3>電力量パネルの表示</h3><select name=emode>";
+  const char *em[3] = {"1H（直近1時間）", "TOTAL（満充電からの合計）", "REMAIN（残量）"};
+  for (int k = 0; k < 3; k++)
+    h += String("<option value=") + k + (energyMode == k ? " selected" : "") + ">" + em[k] + "</option>";
+  h += "</select>";
+  h += "<h3>Wi-Fi</h3>ネットワーク名（SSID）<input name=ssid value='" + htmlEsc(wifiSsid) +
+       "'>パスワード<input name=pass type=password placeholder='変えない場合は空欄'>"
+       "<label><input type=checkbox name=wifion value=1" +
+       String(wifiOn ? " checked" : "") + "> Wi-Fi を使う</label>";
+  h += "<h3>追加のショートカット</h3><p class=s>標準の「電源」ショートカットのほかに配りたいものがあれば、iCloud の共有リンクを登録します。</p>";
+  for (int k = 0; k < SC_MAX; k++) {
+    String n = String(k + 1);
+    h += "名前" + n + "<input name=scn" + n + " value='" + htmlEsc(scName[k]) + "'>";
+    h += "リンク" + n + "<input name=scu" + n + " value='" + htmlEsc(scUrl[k]) + "' placeholder='https://www.icloud.com/shortcuts/...'>";
+  }
+  h += "<button type=submit>保存</button></form>";
+  sendPage(h);
+}
+
+static void handleSettingsSave() {
+  bool wifiChanged = false;
+  {
+    Lock l;
+    for (int i = 0; i < MAX_SLOTS; i++) {
+      if (!slots[i].valid()) continue;
+      String n = String(i + 1);
+      if (web.hasArg("cap" + n)) {
+        uint32_t c = (uint32_t)constrain(web.arg("cap" + n).toInt(), 0L, (long)CAP_MAX);
+        if (c != capWh[i]) {
+          capWh[i] = c;
+          links[i].energy.remValid = false;  // remaining meter starts again from the %
+          links[i].energy.saveNow = true;
+        }
+      }
+      if (web.hasArg("sbac" + n)) sbAC[i] = constrain((int)web.arg("sbac" + n).toInt(), 0, (int)SB_MAX);
+      if (web.hasArg("sbdc" + n)) sbDC[i] = constrain((int)web.arg("sbdc" + n).toInt(), 0, (int)SB_MAX);
+      saveStandby(i);
+    }
+    int a = web.arg("active").toInt() - 1;
+    if (a >= 0 && a < MAX_SLOTS && slots[a].valid() && a != activeSlot) {
+      activeSlot = a;
+      saveSlots();
+    }
+  }
+  if (web.hasArg("emode")) {
+    energyMode = constrain((int)web.arg("emode").toInt(), 0, EM_COUNT - 1);
+    saveEnergyMode();
+  }
+  String ss = web.arg("ssid");
+  ss.trim();
+  bool on = web.arg("wifion") == "1";
+  if (ss.length() && (ss != wifiSsid || web.arg("pass").length() || on != wifiOn)) {
+    if (ss != wifiSsid || web.arg("pass").length()) wifiPass = web.arg("pass");
+    wifiSsid = ss;
+    wifiOn = on;
+    saveWifi();
+    wifiChanged = true;
+  }
+  for (int k = 0; k < SC_MAX; k++) {
+    String n = String(k + 1);
+    scName[k] = web.arg("scn" + n);
+    scName[k].trim();
+    scUrl[k] = web.arg("scu" + n);
+    scUrl[k].trim();
+  }
+  saveShortcuts();
+  requestRender();
+  sendPage(String("<h2>保存しました</h2>") +
+           (wifiChanged ? "<p>Wi-Fi の設定が変わったので、つなぎ直します。少し待ってから開き直してください。</p>" : "") +
+           (sdOk ? "<p>SD カードにもバックアップしました。</p>" : "<p>SD カードがないため、本体にだけ保存しました。</p>"));
+  if (wifiChanged) wifiApplyAt = millis() + 1500;
+}
+
+static void handleSdPage() {
+  if (!sdOk) sdMount(false);
+  sdUpdateSpace();
+  String h = "<h2>SD カードとログ</h2>";
+  h += "<p>カード：" + String(sdOk ? "使用中" : "なし") + "<br>容量：" + sdSpaceText() + "<br>時計：" + clockText() +
+       "<br>最後のバックアップ：" + sdLastBackup + "</p>";
+  if (sdOk) {
+    h += "<form method=post action=/sd/backup><button type=submit>今すぐバックアップ</button></form>";
+    h += "<form method=post action=/sd/restore onsubmit=\"return confirm('SD カードの設定で上書きして再起動します。よろしいですか？')\">"
+         "<button type=submit class=off>SD から設定を復元</button></form>";
+  }
+  h += "<form method=post action=/sd/format onsubmit=\"return confirm('SD カードの中身をすべて消します（ログも消えます）。よろしいですか？')\">"
+       "<button type=submit class=off>SD カードを消去・フォーマット</button></form>";
+  if (sdOk) {
+    h += "<h3>ファイル</h3><p>";
+    File dir = SD.open(SD_LOGDIR);
+    std::vector<String> names;
+    if (dir) {
+      File e;
+      while ((e = dir.openNextFile())) {
+        if (!e.isDirectory()) names.push_back(String(e.name()) + "|" + String((unsigned long)e.size()));
+        e.close();
+      }
+      dir.close();
+    }
+    std::sort(names.begin(), names.end());
+    h += "<a href='/sd/file?f=settings.txt'>settings.txt</a>（設定）<br><a href='/sd/file?f=energy.txt'>energy.txt</a>（電力量）<br>";
+    for (int i = (int)names.size() - 1; i >= 0; i--) {
+      int bar = names[i].indexOf('|');
+      String n = names[i].substring(0, bar);
+      int slash = n.lastIndexOf('/');
+      if (slash >= 0) n = n.substring(slash + 1);
+      h += "<a href='/sd/file?f=log/" + n + "'>" + n + "</a>（" + names[i].substring(bar + 1) + " バイト）<br>";
+    }
+    h += "</p><p class=s>ログ（CSV）は1分ごとに、接続中の機器の残量・入出力・AC/DC の状態を記録しています。Excel で開けます。</p>";
+  }
+  sendPage(h);
+}
+
+static void handleSdFile() {
+  String f = web.arg("f");
+  bool okName = f.length() > 0 && f.length() < 40 && f.indexOf("..") < 0;
+  for (size_t i = 0; okName && i < f.length(); i++) {
+    char c = f[i];
+    okName = isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-' || c == '/';
+  }
+  if (!sdOk || !okName) {
+    webText(404, "ファイルがありません");
+    return;
+  }
+  String path = String(SD_DIR) + "/" + f;
+  File file = SD.open(path.c_str(), FILE_READ);
+  if (!file) {
+    webText(404, "ファイルがありません");
+    return;
+  }
+  int slash = f.lastIndexOf('/');
+  web.sendHeader("Content-Disposition", "attachment; filename=" + f.substring(slash + 1));
+  web.streamFile(file, f.endsWith(".csv") ? "text/csv" : "text/plain");
+  file.close();
+}
+
+static void handleSdAction(int what) {  // 0 backup, 1 restore, 2 format
+  String msg;
+  if (what == 0) {
+    sdSettingsDirty = sdEnergyDirty = true;
+    sdFlush(true);
+    msg = sdOk ? "バックアップしました。" : "SD カードに書けませんでした。";
+  } else if (what == 1) {
+    if (sdOk && sdRestore()) {
+      msg = "復元しました。CoreS3 を再起動します。";
+      restartAt = millis() + 2000;
+    } else {
+      msg = "SD カードに設定のバックアップがありません。";
+    }
+  } else {
+    msg = sdFormat() ? "SD カードを消去しました。今の設定を書き直しました。" : "SD カードを使えませんでした。カードを入れ直すか、PC でフォーマットしてください。";
+  }
+  sendPage("<h2>SD カード</h2><p>" + msg + "</p>");
+  requestRender();
+}
+
+// ---- spoken commands (one Siri shortcut for everything) ----
+// /api/voice?text=...  e.g. "ACオン" "2番のDCをつけて" "AORA10に切り替え" "残量は"
+static String voiceNormalize(String t) {
+  static const char *rep[][2] = {
+      {"０", "0"}, {"１", "1"}, {"２", "2"}, {"３", "3"}, {"４", "4"}, {"５", "5"}, {"６", "6"}, {"７", "7"},
+      {"８", "8"}, {"９", "9"}, {"Ａ", "A"}, {"Ｃ", "C"}, {"Ｄ", "D"}, {"Ｏ", "O"}, {"Ｎ", "N"}, {"Ｆ", "F"},
+      {"エーシー", "AC"}, {"えーしー", "AC"}, {"エイシー", "AC"}, {"ＡＣ", "AC"}, {"Ac", "AC"}, {"ac", "AC"}, {"交流", "AC"}, {"ディーシー", "DC"}, {"でぃーしー", "DC"}, {"ディシー", "DC"}, {"デイシー", "DC"}, {"ＤＣ", "DC"}, {"Dc", "DC"}, {"dc", "DC"},
+      {"デーシー", "DC"}, {"直流", "DC"}, {"一番", "1番"}, {"二番", "2番"}, {"三番", "3番"}, {"四番", "4番"},
+      {"いちばん", "1番"}, {"にばん", "2番"}, {"さんばん", "3番"}, {"よんばん", "4番"}, {" ", ""}, {"　", ""},
+      // "ポタ電2" (portable power station No.2) and the ways dictation may write it
+      {"ポータブル電源", "ポタ電"}, {"ポータブルでんげん", "ポタ電"}, {"ぽた電", "ポタ電"}, {"ポタデン", "ポタ電"},
+      {"ぽたでん", "ポタ電"}, {"ポタ電一", "ポタ電1"}, {"ポタ電二", "ポタ電2"}, {"ポタ電三", "ポタ電3"},
+      {"ポタ電四", "ポタ電4"}, {"ポタ電いち", "ポタ電1"}, {"ポタ電さん", "ポタ電3"}, {"ポタ電よん", "ポタ電4"},
+      // "2号機" = station 2
+      {"一号機", "1号機"}, {"二号機", "2号機"}, {"三号機", "3号機"}, {"四号機", "4号機"}, {"いちごうき", "1号機"},
+      {"にごうき", "2号機"}, {"さんごうき", "3号機"}, {"よんごうき", "4号機"}, {"号器", "号機"}};
+  for (auto &r : rep) t.replace(r[0], r[1]);
+  for (size_t i = 0; i < t.length(); i++)  // ASCII to upper case only (leave UTF-8 bytes alone)
+    if (t[i] >= 'a' && t[i] <= 'z') t.setCharAt(i, t[i] - 32);
+  return t;
+}
+
+static bool hasAny(const String &t, std::initializer_list<const char *> words) {
+  for (auto w : words)
+    if (t.indexOf(w) >= 0) return true;
+  return false;
+}
+
+
+// "%E3%81%82..." -> UTF-8 text (when the shortcut encoded the words twice)
+static String urlDecode(const String &in) {
+  String out;
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '+') out += ' ';
+    else if (c == '%' && i + 2 < in.length() + 0 && isxdigit((unsigned char)in[i + 1]) && isxdigit((unsigned char)in[i + 2])) {
+      char h[3] = {in[i + 1], in[i + 2], 0};
+      out += (char)strtol(h, nullptr, 16);
+      i += 2;
+    } else out += c;
+  }
+  return out;
+}
+
+// Spoken commands (fixed set, always about the station on screen except the
+// switching ones):
+//   1号機 / 2号機 / 3号機 / 4号機   show that station
+//   次の号機                        show the next one
+//   残量                            read out the station on screen
+//   ACオン / ACオフ / DCオン / DCオフ  switch the station on screen (no confirmation)
+static String voiceCommand(String text, bool confirmed) {
+  (void)confirmed;
+  Serial.printf("[voice] raw '%s'\n", text.c_str());
+  for (int k = 0; k < 2 && text.indexOf('%') >= 0; k++) text = urlDecode(text);
+  String t = voiceNormalize(text);
+  Serial.printf("[voice] '%s'\n", t.c_str());
+  if (!t.length()) return "言葉が届いていません。ショートカットの URL の最後に「音声入力されたテキスト」が付いているか確認してください";
+  const char *help = "「1号機」から「4号機」、「次の号機」、「残量」、「AC オン」「AC オフ」「DC オン」「DC オフ」のどれかを話してください";
+
+  bool ac = t.indexOf("AC") >= 0, dc = t.indexOf("DC") >= 0;
+  bool on = hasAny(t, {"オン", "ON", "音"});
+  bool off = hasAny(t, {"オフ", "OFF"});
+  if (ac || dc) {  // AC / DC: always the station on screen
+    if (ac && dc) return help;
+    if (on == off) return String(ac ? "AC" : "DC") + " オンか " + (ac ? "AC" : "DC") + " オフで話してください";
+    return setOutput(activeSlot, ac, on ? 1 : 0, true);
+  }
+  if (hasAny(t, {"次", "つぎ"})) {  // 次の号機
+    Lock l;
+    int to = nextSlot(activeSlot);
+    if (to < 0) return "機器が登録されていません";
+    activeSlot = to;
+    saveSlots();
+    requestRender();
+    return stationName(to) + " を表示しました";
+  }
+  for (int i = 0; i < MAX_SLOTS; i++) {  // 1号機 - 4号機
+    String n = String(i + 1);
+    if (t.indexOf(n + "号") < 0) continue;
+    Lock l;
+    if (!slots[i].valid()) return n + "号機は登録されていません";
+    activeSlot = i;
+    saveSlots();
+    requestRender();
+    Serial.printf("[voice] show No.%d\n", i + 1);
+    return stationName(i) + " を表示しました";
+  }
+  if (hasAny(t, {"残量", "残り", "ざんりょう"})) return sayStatus(activeSlot);
+  return String("分かりませんでした。") + help;
+}
+
+static void handleShortcuts() {
+  String h = "<h2>iPhone ショートカット</h2>";
+  h += String("<a class=b href='") + SC_DEFAULT_URL + "'>" + SC_DEFAULT_NAME + " を追加</a>";
+  for (int k = 0; k < SC_MAX; k++) {
+    if (!scUrl[k].length()) continue;
+    h += "<a class=b href='" + htmlEsc(scUrl[k]) + "'>" + htmlEsc(scName[k].length() ? scName[k] : scUrl[k]) + " を追加</a>";
+  }
+  h += "<p class=s>押すとショートカットアプリが開きます。「ショートカットを追加」を押してください。"
+         "追加したら「Hey Siri、電源」と呼び、続けて命令を話します。</p>";
+  h += "<h3>自分で作る場合（「電源」ショートカットの中身）</h3><ol>"
+       "<li>「テキストを音声入力」（言語：日本語）</li>"
+       "<li>「URLの内容を取得」 <code>http://bluetti.local/api/voice?text=</code>＋「音声入力されたテキスト」</li>"
+       "<li>「テキストを読み上げる」（URLの内容）</li></ol>"
+       "<p>「Hey Siri、電源」→ 続けて「1号機」〜「4号機」「次の号機」「残量」「AC オン」「AC オフ」「DC オン」「DC オフ」のどれかで答えます。AC / DC は画面に表示中の号機を操作します。"
+       "音声での DC オフは確認なしで実行します。</p>"
+       "<h3>共有リンクの作り方</h3><p>ショートカットを長押し →「共有」→「iCloud リンクをコピー」。コピーしたリンクを「設定」ページに貼り付けます。</p>";
+  sendPage(h);
+}
+
+static void sdWebRoutes() {
+  web.on("/settings", HTTP_GET, handleSettingsForm);
+  web.on("/settings", HTTP_POST, handleSettingsSave);
+  web.on("/sd", HTTP_GET, handleSdPage);
+  web.on("/sd/file", HTTP_GET, handleSdFile);
+  web.on("/sd/backup", HTTP_POST, [] { handleSdAction(0); });
+  web.on("/sd/restore", HTTP_POST, [] { handleSdAction(1); });
+  web.on("/sd/format", HTTP_POST, [] { handleSdAction(2); });
+  web.on("/shortcuts", HTTP_GET, handleShortcuts);
+  web.on("/api/time", [] {  // the page sends the phone's clock
+    time_t e = (time_t)web.arg("epoch").toInt();
+    if (e > 1700000000 && (!clockValid() || labs((long)(e - time(nullptr))) > 30)) clockSet(e, "phone");
+    webText(200, clockText("%Y-%m-%d %H:%M:%S"));
+  });
+  web.on("/api/show", [] {  // show another station on the screen: ?st=N, or the next one
+    int i = web.hasArg("st") ? webSlot() : -3;
+    String r;
+    {
+      Lock l;
+      if (i == -3) i = nextSlot(activeSlot);
+      if (i < 0) r = "その号機は登録されていません";
+      else {
+        activeSlot = i;
+        saveSlots();
+        requestRender();
+        r = stationName(i) + " を表示しました";
+      }
+    }
+    webText(200, r);
+  });
+  web.on("/api/next", [] {
+    String r;
+    {
+      Lock l;
+      int i = nextSlot(activeSlot);
+      if (i < 0) r = "機器が登録されていません";
+      else {
+        activeSlot = i;
+        saveSlots();
+        requestRender();
+        r = stationName(i) + " を表示しました";
+      }
+    }
+    webText(200, r);
+  });
+  web.on("/api/voice", [] { webText(200, voiceCommand(web.arg("text"), web.arg("confirm") == "1")); });
+}
+
 void setup() {
   auto cfg = M5.config();
   cfg.serial_baudrate = 115200;
@@ -2533,9 +3463,21 @@ void setup() {
   M5.Speaker.setVolume(SOUND_VOLUME);
   M5.Display.setBrightness(0);
   dataLock = xSemaphoreCreateRecursiveMutex();
+  clockFromRtc();
+  sntp_set_time_sync_notification_cb(onNtpSync);
   loadSlots();
+  loadShortcuts();
+  bool restored = false;
+  if (sdMount(false) && registeredCount() == 0 && sdHasSettings()) {  // empty flash (installer) + backup on the card
+    restored = sdRestore();
+    loadSlots();
+  }
   loadStandby();
   loadEnergyMode();
+  if (restored) {
+    flash = "SETTINGS RESTORED FROM SD";
+    flashUntil = millis() + 5000;
+  }
   for (int i = 0; i < MAX_SLOTS; i++)  // first run of this version: rated capacity from the model
     if (capWh[i] == UINT32_MAX) {
       capWh[i] = capDefaultFor(slots[i].name);
@@ -2592,6 +3534,7 @@ static void handleSerial() {
     int c = Serial.read();
     if (c == 'F') {
       forgetAllSlots();
+      sdFlush(true);  // otherwise the card would bring them back at the next boot
       Serial.println("forgot all registered stations, rebooting");
       Serial.flush();
       ESP.restart();
@@ -2643,6 +3586,12 @@ void loop() {
   handleSerial();
   handleInput();
   wifiLoop();
+  sdLoop();
+  if (restartAt && due(restartAt)) {
+    Serial.println("[sys] restarting after a restore");
+    Serial.flush();
+    ESP.restart();
+  }
   if (readBoardBattery()) requestRender();
   if (errorSoundPending) {  // a switch the station didn't accept
     errorSoundPending = false;

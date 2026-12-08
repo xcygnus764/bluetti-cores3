@@ -3,6 +3,7 @@
 BLUETTI のポータブル電源に Bluetooth で直接つなぎ、残量・入出力・電力量を表示して、
 AC / DC 出力をタッチで切り替える M5Stack CoreS3 用のプログラムです。
 最大4台まで登録して同時に接続でき、Wi-Fi につなぐと iPhone の Siri やブラウザからも操作できます（Wi-Fi は初期状態でオフ）。
+microSD カードを挿すと設定を自動でバックアップし、書き込みソフトで新しい版にしても設定が自動で戻ります。1分ごとの記録（CSV）も残します。
 
 ## どのガイドを読めばいい？
 
@@ -22,6 +23,8 @@ AC / DC 出力をタッチで切り替える M5Stack CoreS3 用のプログラ�
 - PC：Windows 11
 - Wi-Fi / Siri：iPhone のテザリング経由で、ショートカット（Siri）からの AC / DC 操作と状態の読み上げ
 - 書き込みソフト（`BLUETTI-CoreS3-installer.exe`）での書き込み
+- microSD カード：設定の自動バックアップと、書き込み後の自動復元
+- Siri：「Hey Siri、電源」→「1号機」〜「4号機」「次の号機」「残量」「AC オン／オフ」「DC オン／オフ」
 
 同じ世代（暗号化 V2 プロトコル）の他の機種でも動く可能性がありますが、未確認です。
 
@@ -35,7 +38,7 @@ AC / DC 出力をタッチで切り替える M5Stack CoreS3 用のプログラ�
 | `WIFI.md` | Wi-Fi / Siri 機能の要点 |
 | `platformio.ini` | ビルド設定 |
 | `scripts/merge_bin.py` | ビルド後に書き込み用の1ファイル（`bluetti-cores3-merged.bin`）を作る |
-| `src/main.cpp` | 本体プログラム（画面・タッチ・Bluetooth・Wi-Fi・電力量計算） |
+| `src/main.cpp` | 本体プログラム（画面・タッチ・Bluetooth・Wi-Fi・SD カード・電力量計算） |
 | `src/bluetti_crypto.*` | BLUETTI の暗号化通信 |
 | `src/fonts.h`, `fonts/` | 画面用フォント（Antonio）とライセンス |
 
