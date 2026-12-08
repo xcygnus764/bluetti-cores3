@@ -373,7 +373,7 @@ struct Energy {
     }
   }
   void sample(int win, int wout, uint32_t now) {
-    if (lastAt && now - lastAt > ENERGY_MAX_GAP_MS) remCheck = true;  // missed some time
+    if (lastAt && now - lastAt > 300000) remCheck = true;  // missed more than 5 minutes
     if (lastAt && lastIn >= 0 && now - lastAt <= ENERGY_MAX_GAP_MS) {
       float h = (now - lastAt) / 3600000.0f;
       float ei = (lastIn + win) * 0.5f * h, eo = (lastOut + wout) * 0.5f * h;  // trapezoid
@@ -727,15 +727,15 @@ static void poll(Link &L) {
           E.saveNow = true;
           Serial.printf("[energy No.%d] remaining set from %d%%: %.0f Wh\n", (int)(&L - links) + 1, st.soc, E.remWh);
         }
-        // after a reboot or a gap the meter may be stale: if it is more than
-        // 5 points away from the station's %, start again from the %
-        if (E.remValid && E.remCheck && cap > 0 && st.soc >= 0) {
-          float pct = E.remWh * 100.0f / cap;
-          if (fabsf(pct - st.soc) > 5.0f) {
-            Serial.printf("[energy No.%d] meter %.1f%% vs station %d%%: reset from the %%\n", (int)(&L - links) + 1,
-                          pct, st.soc);
-            E.remWh = cap * constrain(st.soc, 0, 100) / 100.0f;
-            E.remEst = st.soc < 100;
+        // After a reboot or a gap the meter may have missed some use. It is
+        // NOT pulled back to the station's % (on some models that % is too
+        // coarse to trust); it is only marked as an estimate ("REMAIN ~")
+        // until the next 100 %.
+        if (E.remValid && E.remCheck) {
+          if (!E.remEst) {
+            Serial.printf("[energy No.%d] gap in the data: remaining shown as an estimate until the next 100%%\n",
+                          (int)(&L - links) + 1);
+            E.remEst = true;
             E.saveNow = true;
           }
           E.remCheck = false;
@@ -2709,7 +2709,7 @@ static void touchKeepAwake() {  // re-run the library's own touch setup
   if (t) t->init();
 }
 
-static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-09e (register dump: D key or hold the % area 3 s)";
+static const char *FW_VERSION = "BLUETTI CoreS3 fw 2026-12-09f (register dump: D key or hold the % area 3 s)";
 
 static void startDump() {
   if (activeSlot < 0 || !activeLive()) {
