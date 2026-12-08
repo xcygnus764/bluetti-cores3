@@ -98,6 +98,7 @@ struct Status {
   int minFull = -1;    // 104 minutes until full, the station's own estimate
   int minEmpty = -1;   // 105 minutes until empty, the station's own estimate
   int packSoc = -1;    // 6005 the battery pack's (BMS) own %, read once a minute
+  int packTemp = -100; // battery temperature in C (raw 6007 - 41); -100 = unknown
 };
 static const char *flash = nullptr;              // short error shown in the header
 static volatile bool errorSoundPending = false;  // set by the Bluetooth task, played by the UI
@@ -135,7 +136,7 @@ static String modelOf(const String &name);
 static uint32_t capDefaultFor(const String &name) {  // known models
   if (!name.length()) return 0;
   String m = modelOf(name);
-  if (m == "AORA300") return 3014;  // 3014.4 Wh
+  if (m == "AORA300" || m == "ELITE 300") return 3014;  // 3014.4 Wh
   if (m == "AORA10") return 128;
   return 0;
 }
@@ -689,7 +690,7 @@ static void poll(Link &L) {
   bool okD = false;
   if (!skip && !aborted && okA && (!L.packReadAt || millis() - L.packReadAt > 60000)) {
     L.packReadAt = millis();
-    okD = readRegisters(L, 6005, 1, d);
+    okD = readRegisters(L, 6005, 5, d);  // 6005 pack %, 6007 temperature (raw - 41)
   }
 
   {
@@ -698,13 +699,35 @@ static void poll(Link &L) {
     if (okA) {
       String m = swapString(a, (110 - 100) * 2, 12);
       if (m.length()) st.model = m;
+      {  // auto-detect the rated capacity from the model the station reports
+        int li = (int)(&L - links);
+        if (capWh[li] == 0 && st.model.length()) {
+          uint32_t c = capDefaultFor(st.model);
+          if (c) {
+            capWh[li] = c;
+            saveStandby(li);
+            sdSettingsDirty = true;
+            Serial.printf("[cap No.%d] auto-set %lu Wh from model %s\n", li + 1, (unsigned long)c, st.model.c_str());
+          }
+        }
+      }
       st.soc = u16(a, 100, 102);
       st.packV100 = u16(a, 100, 100);
       st.packI = (int16_t)u16(a, 100, 101);
       st.chgState = u16(a, 100, 103);
       st.minFull = u16(a, 100, 104);
       st.minEmpty = u16(a, 100, 105);
-      if (okD) st.packSoc = u16(d, 6005, 6005);
+      if (okD) {
+        st.packSoc = u16(d, 6005, 6005);
+        // 6007 = temperature raw; value - 41 = C (AORA300). Some models (AORA10)
+        // return 0 here and have no battery temperature: treat that as unknown.
+        int traw = u16(d, 6005, 6007);
+        st.packTemp = (traw >= 1 && traw <= 120) ? traw - 41 : -100;
+        int li = (int)(&L - links);
+        Serial.printf("[pack No.%d] 6005..6009 = %d %d %d %d %d | temp=%s\n", li + 1, u16(d, 6005, 6005),
+                      u16(d, 6005, 6006), traw, u16(d, 6005, 6008), u16(d, 6005, 6009),
+                      st.packTemp > -100 ? (String(st.packTemp) + "C").c_str() : "n/a");
+      }
       Energy &E = L.energy;
       if (st.soc >= 100 && E.lastSoc >= 0 && E.lastSoc < 100) {  // just reached full: start over
         Serial.printf("[energy No.%d] 100%%: totals reset (in %.0f Wh, out %.0f Wh)\n",
@@ -1398,11 +1421,13 @@ static void drawMainHeader() {
   }
 
   bool live = strcmp(connText(), "CONNECTED") == 0;
-  const char *msg = connText();
+  String msg = connText();
   uint16_t col = live ? C_GREEN : C_AMBER;
   if (flash && millis() < flashUntil) {
     msg = flash;
     col = C_RED;
+  } else if (live && S().packTemp > -100) {  // battery temperature next to CONNECTED
+    msg = String(S().packTemp) + "C  " + msg;
   }
   canvas.setFont(&fLbl.font);
   canvas.setTextColor(col);
@@ -2110,7 +2135,7 @@ static void capacityPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-09h"
+#define FW_VER "2026-12-09k"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -3275,11 +3300,11 @@ static void sdLogTick() {
       // columns after calc_pct come from the station's battery registers (100-105, 6005)
       float v = st.packV100 >= 0 ? st.packV100 / 100.0f : -1, a = st.packI >= 0 ? st.packI / 10.0f : -1;
       int bw = (v >= 0 && a >= 0) ? (int)(v * a + 0.5f) : -1;
-      snprintf(b, sizeof b, "%s,%lu,%d,%s,%s,%d,%d,%d,%d,%d,%d,%d,%.0f,%.1f,%.2f,%.1f,%d,%d,%d,%d,%d\n", t.c_str(),
+      snprintf(b, sizeof b, "%s,%lu,%d,%s,%s,%d,%d,%d,%d,%d,%d,%d,%.0f,%.1f,%.2f,%.1f,%d,%d,%d,%d,%d,%d\n", t.c_str(),
                (unsigned long)(millis() / 60000), i + 1, deviceLabel(slots[i]).c_str(), slots[i].addr.c_str(), st.soc,
                st.acIn, st.acOut, st.dcIn, st.dcOut, st.acOn, st.dcOn, E.remValid ? E.remWh : -1.0f,
                (E.remValid && capWh[i]) ? E.remWh * 100.0f / capWh[i] : -1.0f, v, a, bw, st.chgState, st.minFull,
-               st.minEmpty, st.packSoc);
+               st.minEmpty, st.packSoc, st.packTemp > -100 ? st.packTemp : -99);
       lines += b;
     }
   }
@@ -3293,7 +3318,7 @@ static void sdLogTick() {
   }
   if (isNew)
     f.print("time,uptime_min,station,model,address,soc,ac_in_w,ac_out_w,dc_in_w,dc_out_w,ac_on,dc_on,remain_wh,calc_pct,"
-            "batt_v,batt_a,batt_w,state,min_to_full,min_to_empty,pack_soc\n");
+            "batt_v,batt_a,batt_w,state,min_to_full,min_to_empty,pack_soc,pack_temp_c\n");
   f.print(lines);
   f.close();
 }
