@@ -57,7 +57,7 @@ static const uint32_t HANDSHAKE_TIMEOUT_MS = 20000;
 static const uint32_t SESSION_SETTLE_MS = 1500;
 static const int MAX_FAILED_POLLS = 3;
 
-static const uint16_t REG_AC = 2011, REG_DC = 2012;
+static const uint16_t REG_AC = 2011, REG_DC = 2012, REG_LED = 2007;
 
 
 // ---- notifications (BLE host task -> Bluetooth task), one queue per link ----
@@ -99,6 +99,8 @@ struct Status {
   int minEmpty = -1;   // 105 minutes until empty, the station's own estimate
   int packSoc = -1;    // 6005 the battery pack's (BMS) own %, read once a minute
   int packTemp = -100; // battery temperature in C (raw 6007 - 41); -100 = unknown
+  int ledMode = -1;    // 2007 built-in light: 0 off, 1 cool white, 2 warm white, 3 SOS; -1 none
+  bool hasLed = false;
 };
 static const char *flash = nullptr;              // short error shown in the header
 static volatile bool errorSoundPending = false;  // set by the Bluetooth task, played by the UI
@@ -139,6 +141,17 @@ static uint32_t capDefaultFor(const String &name) {  // known models
   if (m == "AORA300" || m == "ELITE 300") return 3014;  // 3014.4 Wh
   if (m == "AORA10") return 128;
   return 0;
+}
+
+// Which models have a built-in light (register 2007). The BLUETTI app decides
+// this per model from a big capability table; rather than trust a guessed copy
+// of it, this is an explicit allow-list of models confirmed to have the light,
+// so a LIGHT button never appears (or reg 2007 is written) on a model without
+// one. AORA10 is confirmed on hardware; EL10V2 is its rebadged twin. Add more
+// as they are confirmed.
+static bool modelHasLight(const String &model) {
+  String m = modelOf(model);
+  return m == "AORA10" || m == "EL10V2";
 }
 
 // a setting / the energy meters changed: the SD card copy is rewritten from the UI loop
@@ -430,7 +443,7 @@ struct Link {
   int failedPolls = 0;
   Status status;
   const char *conn = "SEARCHING";
-  volatile bool busyAC = false, busyDC = false;  // a switch write is in flight
+  volatile bool busyAC = false, busyDC = false, busyLed = false;  // a switch write is in flight
   Energy energy;
 };
 static Link links[MAX_SLOTS];  // links[i] serves slots[i]
@@ -674,6 +687,57 @@ static String swapString(const Bytes &p, size_t off, size_t n) {
   return s;
 }
 
+// ---- "watch" diagnostic: find which register a setting lives in ----
+// Serial 'L' starts it for the station on screen; it reads a few control
+// ranges every poll and prints any register whose value changed, so toggling
+// a feature (e.g. the built-in LED) on the unit reveals its register.
+static const uint16_t WATCH_RANGES[][2] = {{140, 60}, {2000, 100}, {2200, 100}, {6120, 40}};
+static const int WATCH_N = 140 + 100 + 100 + 40;  // total registers watched
+static volatile int watchSlot = -1;
+static volatile uint32_t watchUntil = 0;
+static int watchPrev[MAX_SLOTS][300];
+static bool watchHave[MAX_SLOTS];
+
+static void watchTick(Link &L) {
+  int li = (int)(&L - links);
+  if (watchSlot != li) return;
+  if ((int32_t)(watchUntil - millis()) <= 0) {
+    if (watchSlot == li) {
+      Serial.printf("[watch] done for No.%d\n", li + 1);
+      watchSlot = -1;
+    }
+    return;
+  }
+  int cur[300], n = 0;
+  for (auto &rg : WATCH_RANGES) {
+    uint16_t base = rg[0], cnt = rg[1];
+    for (uint16_t off = 0; off < cnt; off += 20) {
+      uint16_t take = min<uint16_t>(20, cnt - off);
+      Bytes buf;
+      bool ok = readRegisters(L, base + off, take, buf);
+      for (uint16_t k = 0; k < take; k++) cur[n++] = ok ? (int)u16(buf, base + off, base + off + k) : -1;
+      if (uxQueueMessagesWaiting(cmdQueue) > 0) return;  // yield to a button press
+    }
+  }
+  if (!watchHave[li]) {
+    memcpy(watchPrev[li], cur, sizeof(int) * n);
+    watchHave[li] = true;
+    Serial.printf("[watch] baseline for No.%d captured (%d regs). Now toggle the feature on the unit.\n", li + 1, n);
+    return;
+  }
+  int changes = 0, idx = 0;
+  for (auto &rg : WATCH_RANGES) {
+    for (uint16_t k = 0; k < rg[1]; k++, idx++) {
+      if (cur[idx] != watchPrev[li][idx] && cur[idx] >= 0 && watchPrev[li][idx] >= 0) {
+        Serial.printf("[watch] reg %d: %d -> %d\n", rg[0] + k, watchPrev[li][idx], cur[idx]);
+        changes++;
+      }
+      watchPrev[li][idx] = cur[idx];
+    }
+  }
+  if (!changes) Serial.printf("[watch] No.%d: no change\n", li + 1);
+}
+
 static void poll(Link &L) {
   // A button press must not wait for a whole poll (three encrypted reads):
   // stop between reads as soon as a command is queued.
@@ -684,7 +748,7 @@ static void poll(Link &L) {
   bool aborted = cmdWaiting();
   bool okB = !skip && !aborted && readRegisters(L, 140, 8, b);  // DC out, AC out, DC in, AC in
   aborted = aborted || cmdWaiting();
-  bool okC = !skip && !aborted && readRegisters(L, REG_AC, 2, c);  // AC / DC output switches
+  bool okC = !skip && !aborted && readRegisters(L, REG_LED, 6, c);  // 2007 LED .. 2011 AC, 2012 DC
   aborted = aborted || cmdWaiting();
   Bytes d;  // the battery pack's own %: once a minute is plenty
   bool okD = false;
@@ -692,6 +756,7 @@ static void poll(Link &L) {
     L.packReadAt = millis();
     okD = readRegisters(L, 6005, 5, d);  // 6005 pack %, 6007 temperature (raw - 41)
   }
+  watchTick(L);
 
   {
     Lock l;
@@ -800,7 +865,10 @@ static void poll(Link &L) {
       }
     }
     if (okC) {
-      uint16_t ac = u16(c, REG_AC, REG_AC), dc = u16(c, REG_AC, REG_DC);
+      uint16_t ac = u16(c, REG_LED, REG_AC), dc = u16(c, REG_LED, REG_DC);
+      int lm = (int)u16(c, REG_LED, REG_LED);
+      st.hasLed = modelHasLight(st.model);  // by model, not by the register (0 = off = no light)
+      st.ledMode = (st.hasLed && lm >= 0 && lm <= 3) ? lm : -1;
       if (!L.busyAC) st.acOn = ac <= 1 ? ac : -1;
       if (!L.busyDC) st.dcOn = dc <= 1 ? dc : -1;
     }
@@ -979,6 +1047,24 @@ static bool waitForCmd(uint32_t ms) {
 }
 
 static void doToggle(Link &L, uint16_t reg, int target, int was) {
+  if (reg == REG_LED) {  // built-in light: write the mode (0-3), no on/off semantics
+    Serial.printf("[ctrl No.%d] LED -> %d\n", (int)(&L - links) + 1, target);
+    bool ok = L.st == Link::Live && writeRegister(L, reg, target);
+    {
+      Lock l;
+      if (!ok) {
+        L.status.ledMode = was;
+        errorSoundPending = true;
+        flash = "LED FAILED";
+        flashUntil = millis() + 4000;
+      }
+      L.busyLed = false;
+    }
+    requestRender();
+    L.fastUntil = millis() + FAST_POLL_WINDOW_MS;
+    L.nextPoll = millis() + FIRST_REREAD_MS;
+    return;
+  }
   bool isAC = reg == REG_AC;
   Serial.printf("[ctrl No.%d] %s -> %s\n", (int)(&L - links) + 1, isAC ? "AC" : "DC", target ? "ON" : "OFF");
   bool ok = L.st == Link::Live && writeRegister(L, reg, target);
@@ -1261,6 +1347,11 @@ static const Rect R_DC = {COL_R, 172, COL_W, 64};
 // very bottom edge (y 236-239) or in the gaps, and those presses must count.
 static const Rect T_AC = {0, 166, 160, 90};
 static const Rect T_DC = {160, 166, 160, 90};
+// bottom row is AC + DC, or AC + DC + LIGHT when the station has a built-in light.
+// renderStatus fills these each frame; the touch handler reads them.
+static Rect curRAC = {COL_L, 172, COL_W, 64}, curRDC = {COL_R, 172, COL_W, 64}, curRLED = {0, 0, 0, 0};
+static Rect curTAC = {0, 166, 160, 90}, curTDC = {160, 166, 160, 90}, curTLED = {0, 0, 0, 0};
+static bool curHasLed = false;
 static const Rect R_HEAD = {0, 0, 200, 40};  // tap: next station, hold 2 s: station list
 static const uint32_t HEAD_HOLD_MS = 2000;
 
@@ -1474,10 +1565,27 @@ static void drawSwitch(const Rect &r, const char *name, int on, bool busy) {
   uint16_t fg = on == 1 ? C_BG : C_TEXT;
   canvas.setFont(&fBtn.font);
   canvas.setTextColor(fg);
-  canvas.setTextDatum(textdatum_t::middle_center);
-  canvas.drawString(name, r.x + 46, r.y + r.h / 2 + 1);
+  int cy = r.y + r.h / 2 + 1;
+  canvas.setTextDatum(textdatum_t::middle_left);
+  canvas.drawString(name, r.x + 16, cy);
   const char *st = busy ? "..." : on == 1 ? "ON" : on == 0 ? "OFF" : "-";
-  canvas.drawString(st, r.x + r.w - 40, r.y + r.h / 2 + 1);
+  canvas.setTextDatum(textdatum_t::middle_right);
+  canvas.drawString(st, r.x + r.w - 16, cy);
+}
+
+// built-in light button (shown only for stations that have one)
+static void drawLight(const Rect &r, int mode, bool busy) {
+  uint16_t bg = mode == 1 ? C_SKY : mode == 2 ? C_AMBER : mode == 3 ? C_RED : C_OFF;
+  canvas.fillRoundRect(r.x, r.y, r.w, r.h, 14, bg);
+  if (busy) canvas.drawRoundRect(r.x, r.y, r.w, r.h, 14, C_TEXT);
+  uint16_t fg = mode >= 1 ? C_BG : C_TEXT;
+  canvas.setTextColor(fg);
+  canvas.setTextDatum(textdatum_t::middle_center);
+  canvas.setFont(&fBtn.font);
+  canvas.drawString("LIGHT", r.x + r.w / 2, r.y + 22);
+  canvas.setFont(&fLbl.font);
+  const char *nm = mode == 1 ? "COOL" : mode == 2 ? "WARM" : mode == 3 ? "SOS" : "OFF";
+  canvas.drawString(nm, r.x + r.w / 2, r.y + r.h - 16);
 }
 
 // ---- DC off needs a 5 s hold on the DC button ----
@@ -1766,8 +1874,25 @@ static void renderStatus() {
 
   drawPowerCard(COL_L, S().acIn, S().acOut);
   drawPowerCard(COL_R, S().dcIn, S().dcOut);
-  drawSwitch(R_AC, "AC", S().acOn, A() && A()->busyAC);
-  drawSwitch(R_DC, "DC", S().dcOn, A() && A()->busyDC);
+  curHasLed = S().hasLed;
+  if (curHasLed) {  // make room for a third button
+    curRAC = {COL_L, 172, 100, 64};
+    curRDC = {110, 172, 100, 64};
+    curRLED = {214, 172, 100, 64};
+    curTAC = {0, 166, 106, 90};
+    curTDC = {106, 166, 106, 90};
+    curTLED = {212, 166, 108, 90};
+  } else {
+    curRAC = R_AC;
+    curRDC = R_DC;
+    curRLED = {0, 0, 0, 0};
+    curTAC = T_AC;
+    curTDC = T_DC;
+    curTLED = {0, 0, 0, 0};
+  }
+  drawSwitch(curRAC, "AC", S().acOn, A() && A()->busyAC);
+  drawSwitch(curRDC, "DC", S().dcOn, A() && A()->busyDC);
+  if (curHasLed) drawLight(curRLED, S().ledMode, A() && A()->busyLed);
 }
 
 // ---- station list ----
@@ -2135,7 +2260,7 @@ static void capacityPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-09k"
+#define FW_VER "2026-12-09p"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -2420,6 +2545,8 @@ static const char *PAGE_HEAD =
     "code{background:#263241;padding:1px 4px;border-radius:4px}h3{margin-top:24px}"
     "p{line-height:1.6}</style></head><body>";
 
+static String setLed(int i, int mode);
+
 static void handleRoot() {
   if (wifiSetup) {  // setup access point: go straight to the form
     web.sendHeader("Location", "/wifi", true);
@@ -2436,6 +2563,16 @@ static void handleRoot() {
     h += "<a class=b href='/api/dc?on=1" + q + "'>DC オン</a>";
     h += "<a class='b off' href='/api/dc?on=0&confirm=1" + q +
          "' onclick=\"return confirm('DC をオフにしますか？')\">DC オフ</a>";
+    {
+      Lock l;
+      if (links[i].status.hasLed) {
+        h += "<p>照明</p>";
+        const char *nm[4] = {"消灯", "クール", "暖色", "SOS"};
+        for (int m = 0; m < 4; m++)
+          h += "<a class='b" + String(m == 0 ? " off" : "") + "' href='/api/led?m=" + String(m) + q + "'>" + nm[m] +
+               "</a>";
+      }
+    }
   }
   h += "<p><a href='/'>更新</a> ・ <a href='/settings'>設定</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
        "<a href='/shortcuts'>ショートカット</a> ・ <a href='/wifi'>Wi-Fi 設定</a></p>"
@@ -2480,6 +2617,9 @@ static void webBegin() {
   web.on("/wifi", HTTP_GET, handleWifiForm);
   web.on("/wifi", HTTP_POST, handleWifiSave);
   web.on("/api/ac", [] { handleSwitch(true); });
+  web.on("/api/led", [] {  // built-in light: ?m=0..3 (0 off,1 cool,2 warm,3 SOS), ?st optional
+    webText(200, setLed(webSlot(), web.arg("m").toInt()));
+  });
   web.on("/api/dc", [] { handleSwitch(false); });
   web.on("/api/say", [] { webText(200, sayStatus(webSlot())); });
   web.on("/api/status", [] { web.send(200, "application/json", statusJson(webSlot())); });
@@ -2567,7 +2707,7 @@ static void updateDcHold() {
     cancelDcHold(false);
     return;
   }
-  if (!(touch.isDown() && T_DC.hit(touch.x(), touch.y()))) {
+  if (!(touch.isDown() && curTDC.hit(touch.x(), touch.y()))) {
     sndTap();
     cancelDcHold(true);  // let go too early
     return;
@@ -2761,6 +2901,31 @@ static void touchKeepAwake() {  // re-run the library's own touch setup
 
 static const char *FW_VERSION = "BLUETTI CoreS3 fw " FW_VER " (register dump: D key or hold the % area 3 s)";
 
+static const char *ledName(int m) {
+  return m == 0 ? "消灯" : m == 1 ? "クールホワイト" : m == 2 ? "暖色" : m == 3 ? "SOS" : "不明";
+}
+// set the built-in light (register 2007) on stations that have one
+static String setLed(int i, int mode) {
+  Lock l;
+  if (i == -2) return "その号機は登録されていません";
+  if (i < 0) return "機器が登録されていません";
+  if (mode < 0 || mode > 3) return "照明の値が不正です";
+  Link &L = links[i];
+  if (L.st != Link::Live) return stationName(i) + " に接続していません";
+  if (!L.status.hasLed) return stationName(i) + " に内蔵照明はありません";
+  if (L.busyLed) return "前の照明の操作を送信中です";
+  if (L.status.ledMode == mode) return String("照明はすでに") + ledName(mode) + "です";
+  int was = L.status.ledMode;
+  L.status.ledMode = mode;
+  L.busyLed = true;
+  sndTap();
+  send(Cmd::Toggle, i, REG_LED, mode, was);
+  const char *ascii = mode == 1 ? "LIGHT COOL" : mode == 2 ? "LIGHT WARM" : mode == 3 ? "LIGHT SOS" : "LIGHT OFF";
+  showFlash(ascii);  // header font has no Japanese, so keep the on-screen flash ASCII
+  requestRender();
+  return stationName(i) + " の照明を" + ledName(mode) + "にしました";
+}
+
 static void startDump() {
   if (activeSlot < 0 || !activeLive()) {
     Serial.println("[dump] the station on screen is not connected");
@@ -2910,9 +3075,13 @@ static void handleInput() {
       energyMode = (energyMode + 1) % EM_COUNT;  // 1H -> TOTAL -> REMAIN -> TIME -> CLOCK -> BATT
       saveEnergyMode();
       requestRender();
-    } else if (T_AC.hit(tx, ty)) {
+    } else if (curHasLed && curTLED.hit(tx, ty)) {
+      int m = S().ledMode;
+      Serial.printf("[ui] LIGHT tap, mode %d -> %d\n", m, (m + 1) & 3);
+      setLed(activeSlot, (m >= 0 ? (m + 1) & 3 : 1));  // off->cool->warm->SOS->off
+    } else if (curTAC.hit(tx, ty)) {
       toggle(true);
-    } else if (T_DC.hit(tx, ty)) {
+    } else if (curTDC.hit(tx, ty)) {
       if (S().dcOn == 1 && activeLive() && !A()->busyDC) {
         sndTap();
         dcHolding = true;  // DC off needs a 5 s hold
@@ -4431,6 +4600,17 @@ static void handleSerial() {
       ESP.restart();
     }
     if (c == 'D' || c == 'd') startDump();  // survey all registers of the station on screen
+  if (c == 'L' || c == 'l') {  // watch for changing registers (find a setting's register)
+    if (activeSlot < 0 || !activeLive()) {
+      Serial.println("[watch] the station on screen is not connected");
+    } else {
+      watchHave[activeSlot] = false;
+      watchUntil = millis() + 180000;
+      watchSlot = activeSlot;
+      Serial.printf("[watch] started for No.%d for 3 min. Keep still, wait for 'baseline captured', then toggle the feature.\n",
+                    activeSlot + 1);
+    }
+  }
     if (c == 'V' || c == 'v') Serial.println(FW_VERSION);
     if (c == 'T' && A()) {
       Lock l;
