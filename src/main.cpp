@@ -2260,7 +2260,7 @@ static void capacityPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-09p"
+#define FW_VER "2026-12-10h"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -2390,6 +2390,67 @@ static void lightLoop() {
     lastLog = millis();
     Serial.printf("[light] raw %d -> brightness %d (%s)\n", lightRaw, brightNow, brightModeText());
   }
+}
+
+// ---- external light (Grove - MOSFET on Port.A, SIG = G2) ----
+// PWM dimming of a 12V LED load switched by a Grove MOSFET (CJQ4435, P-ch).
+// Level 0 = off, 1..10 = brightness. Siri is reserved for this light.
+// Port.A 5V (for the MOSFET's own logic) is enabled in extLightBegin().
+static const int EXT_LIGHT_PIN = 1;       // Port.A yellow = SIG (G1, verified by measuring the cable)
+static const int EXT_LIGHT_CH = 7;        // LEDC channel (speaker is I2S, LCD uses AXP: free)
+static const int EXT_LIGHT_FREQ = 1000;   // Hz, flicker-free for LED
+static const int EXT_LIGHT_BITS = 8;      // duty 0..255
+static uint8_t extLight = 0;              // current level 0..10
+static uint8_t extLightLast = 10;         // level restored by "on" / 点灯
+
+static uint8_t extDuty(uint8_t level) {
+  if (level == 0) return 0;
+  if (level >= 10) return 255;
+  float f = level / 10.0f;               // mild gamma so low steps look even
+  int d = (int)(255.0f * f * f + 0.5f);
+  return (uint8_t)(d < 6 ? 6 : d);       // keep level 1 visibly on
+}
+
+static void extLightApply() { ledcWrite(EXT_LIGHT_CH, extDuty(extLight)); }
+
+static void saveExtLight() {
+  Preferences p;
+  p.begin("light", false);
+  p.putUChar("lvl", extLight);
+  p.putUChar("last", extLightLast);
+  p.end();
+  sdSettingsDirty = true;
+}
+
+static void setExtLight(int level) {
+  if (level < 0) level = 0;
+  if (level > 10) level = 10;
+  extLight = (uint8_t)level;
+  if (extLight > 0) extLightLast = extLight;
+  extLightApply();
+  saveExtLight();
+  requestRender();
+}
+
+static void extLightBegin() {
+  M5.Power.setExtOutput(true);            // Grove Port.A 5V for the MOSFET logic
+  ledcSetup(EXT_LIGHT_CH, EXT_LIGHT_FREQ, EXT_LIGHT_BITS);
+  ledcAttachPin(EXT_LIGHT_PIN, EXT_LIGHT_CH);
+  Preferences p;
+  p.begin("light", true);
+  extLight = p.getUChar("lvl", 0);
+  extLightLast = p.getUChar("last", 10);
+  p.end();
+  if (extLight > 10) extLight = 10;
+  if (extLightLast < 1 || extLightLast > 10) extLightLast = 10;
+  extLightApply();
+}
+
+// Returns a Japanese sentence (for Siri / web) after applying the level.
+static String extLightMsg(int level) {
+  setExtLight(level);
+  if (extLight == 0) return "照明を消しました";
+  return "照明を明るさ" + String(extLight) + "にしました";
 }
 
 // ---- actions ----
@@ -2574,6 +2635,12 @@ static void handleRoot() {
       }
     }
   }
+  h += "<p>外部照明（現在: " + (extLight ? "明るさ" + String(extLight) : String("消灯")) + "）</p>";
+  h += "<a class='b off' href='/api/extlight?level=0'>消灯</a>";
+  const int lv[] = {2, 5, 8, 10};
+  const char *ln[] = {"明るさ2", "明るさ5", "明るさ8", "全灯(10)"};
+  for (int k = 0; k < 4; k++)
+    h += "<a class=b href='/api/extlight?level=" + String(lv[k]) + "'>" + ln[k] + "</a>";
   h += "<p><a href='/'>更新</a> ・ <a href='/settings'>設定</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
        "<a href='/shortcuts'>ショートカット</a> ・ <a href='/wifi'>Wi-Fi 設定</a></p>"
        "<script>fetch('/api/time?epoch='+Math.floor(Date.now()/1000))</script></body></html>";
@@ -2619,6 +2686,12 @@ static void webBegin() {
   web.on("/api/ac", [] { handleSwitch(true); });
   web.on("/api/led", [] {  // built-in light: ?m=0..3 (0 off,1 cool,2 warm,3 SOS), ?st optional
     webText(200, setLed(webSlot(), web.arg("m").toInt()));
+  });
+  web.on("/api/extlight", [] {  // external MOSFET light: ?level=0..10, or ?on=1|0
+    int lvl;
+    if (web.hasArg("on")) lvl = web.arg("on") == "1" ? extLightLast : 0;
+    else lvl = web.arg("level").toInt();
+    webText(200, extLightMsg(lvl));
   });
   web.on("/api/dc", [] { handleSwitch(false); });
   web.on("/api/say", [] { webText(200, sayStatus(webSlot())); });
@@ -4355,7 +4428,8 @@ static String voiceNormalize(String t) {
       {"ポタ電四", "ポタ電4"}, {"ポタ電いち", "ポタ電1"}, {"ポタ電さん", "ポタ電3"}, {"ポタ電よん", "ポタ電4"},
       // "2号機" = station 2
       {"一号機", "1号機"}, {"二号機", "2号機"}, {"三号機", "3号機"}, {"四号機", "4号機"}, {"いちごうき", "1号機"},
-      {"にごうき", "2号機"}, {"さんごうき", "3号機"}, {"よんごうき", "4号機"}, {"号器", "号機"}};
+      {"にごうき", "2号機"}, {"さんごうき", "3号機"}, {"よんごうき", "4号機"}, {"号器", "号機"},
+      {"転倒", "点灯"}, {"店頭", "点灯"}};  // "てんとう" homophones of 点灯
   for (auto &r : rep) t.replace(r[0], r[1]);
   for (size_t i = 0; i < t.length(); i++)  // ASCII to upper case only (leave UTF-8 bytes alone)
     if (t[i] >= 'a' && t[i] <= 'z') t.setCharAt(i, t[i] - 32);
@@ -4384,6 +4458,32 @@ static String urlDecode(const String &in) {
   return out;
 }
 
+// A level 0..10 from the text, else -1. Siri writes spoken numbers as kana or
+// homophone kanji ("に"=2, "後"=5, "級"=9, "寿"=10 ...), so accept those too.
+// Only called once the text is already known to be a light command.
+static int parseLevel(const String &t) {
+  if (t.indexOf("10") >= 0) return 10;
+  // Longer / more specific readings first so "しち"(7) is not caught as "し"(4).
+  static const struct { const char *w; int n; } R[] = {
+      {"じゅう", 10}, {"十", 10}, {"寿", 10},
+      {"きゅう", 9}, {"九", 9}, {"級", 9},
+      {"はち", 8}, {"八", 8},
+      {"しち", 7}, {"なな", 7}, {"七", 7},
+      {"ろく", 6}, {"六", 6},
+      {"いち", 1}, {"一", 1}, {"位置", 1},
+      {"さん", 3}, {"三", 3},
+      {"よん", 4}, {"四", 4}, {"師", 4},
+      {"ご", 5}, {"五", 5}, {"後", 5}, {"語", 5}, {"御", 5},
+      {"に", 2}, {"二", 2},
+      {"し", 4}, {"く", 9},            // single-char fallbacks last
+      {"ぜろ", 0}, {"零", 0}};
+  for (auto &e : R)
+    if (t.indexOf(e.w) >= 0) return e.n;
+  for (size_t i = 0; i < t.length(); i++)
+    if (t[i] >= '0' && t[i] <= '9') return t[i] - '0';
+  return -1;
+}
+
 // Spoken commands (fixed set, always about the station on screen except the
 // switching ones):
 //   1号機 / 2号機 / 3号機 / 4号機   show that station
@@ -4397,7 +4497,17 @@ static String voiceCommand(String text, bool confirmed) {
   String t = voiceNormalize(text);
   Serial.printf("[voice] '%s'\n", t.c_str());
   if (!t.length()) return "言葉が届いていません。ショートカットの URL の最後に「音声入力されたテキスト」が付いているか確認してください";
-  const char *help = "「1号機」から「4号機」、「次の号機」、「残量」、「AC オン」「AC オフ」「DC オン」「DC オフ」のどれかを話してください";
+  const char *help = "「1号機」から「4号機」、「次の号機」、「残量」、「AC オン」「AC オフ」「DC オン」「DC オフ」、照明の「明るさ0〜10」のどれかを話してください";
+
+  // 外部照明（MOSFET）: 「明るさN」(N=0..10)。0=消灯、10=全灯。点灯/消灯も可。
+  // Siri はこの照明用に確保。認識が安定する「明るさ」のみを合言葉にする。
+  if (hasAny(t, {"明るさ", "あかるさ", "点灯", "消灯"})) {
+    if (hasAny(t, {"消灯", "けして", "けす"})) return extLightMsg(0);
+    int n = parseLevel(t);
+    if (n >= 0) return extLightMsg(n);
+    if (hasAny(t, {"点灯", "つけて", "つけ"})) return extLightMsg(extLightLast);
+    return "照明は「明るさ0」から「明るさ10」で操作してください（0で消灯）";
+  }
 
   bool ac = t.indexOf("AC") >= 0, dc = t.indexOf("DC") >= 0;
   bool on = hasAny(t, {"オン", "ON", "音"});
@@ -4444,7 +4554,7 @@ static void handleShortcuts() {
        "<li>「テキストを音声入力」（言語：日本語）</li>"
        "<li>「URLの内容を取得」 <code>http://bluetti.local/api/voice?text=</code>＋「音声入力されたテキスト」</li>"
        "<li>「テキストを読み上げる」（URLの内容）</li></ol>"
-       "<p>「Hey Siri、電源」→ 続けて「1号機」〜「4号機」「次の号機」「残量」「AC オン」「AC オフ」「DC オン」「DC オフ」のどれかで答えます。AC / DC は画面に表示中の号機を操作します。"
+       "<p>「Hey Siri、電源」→ 続けて「1号機」〜「4号機」「次の号機」「残量」「AC オン」「AC オフ」「DC オン」「DC オフ」、外部照明の「明るさ0」〜「明るさ10」（0で消灯）のどれかで答えます。AC / DC は画面に表示中の号機を操作します。"
        "音声での DC オフは確認なしで実行します。</p>"
        "<h3>共有リンクの作り方</h3><p>ショートカットを長押し →「共有」→「iCloud リンクをコピー」。コピーしたリンクを「設定」ページに貼り付けます。</p>";
   sendPage(h);
@@ -4559,6 +4669,7 @@ void setup() {
   loadFonts();
   readBoardBattery();
   lightBegin();
+  extLightBegin();
   render();
   setScreen(true);
 
