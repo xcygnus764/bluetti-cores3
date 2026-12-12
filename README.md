@@ -53,6 +53,16 @@ Wi-Fi なしの前の版は、ブランチ **v1.0** にあります（ページ�
 - 非公式ツールです。BLUETTI 社・M5Stack 社とは関係ありません。使用は自己責任でお願いします。
 - 電力量・残量の値は、5秒ごとの読み取りから計算した目安です。
 
+<a name="donate"></a>
+
+## 寄付・サポート
+
+このプロジェクトが役に立った方からの寄付を受け付けています（任意です）。日本国内の方は PayPay で送れます。
+
+- PayPay アプリで「送る」→ 送金先の検索で PayPay ID **`xcygnus7641`** を入力して送金してください。
+
+使っていただくだけでも大歓迎です。開発の継続の励みになります。
+
 ## クレジット
 
 - 通信と暗号化の処理は [nicpottier/bluetti-esp32-controller](https://github.com/nicpottier/bluetti-esp32-controller)（MIT License、`LICENSE` を参照）を移植したものです。
