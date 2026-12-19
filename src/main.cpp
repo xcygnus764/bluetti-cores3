@@ -1970,6 +1970,9 @@ static const int MAXROW_MINUS_X = 150, MAXROW_PLUS_X = 252, MAXROW_BTN_W = 56;
 // Registered stations (drag to scroll): tap = show on the main screen,
 // CAP = rated capacity, W = standby watts, DEL = delete. Last row: MAX (- / +).
 static void renderRegistered() {
+  // how many are connected, and the free memory (a full house needs some)
+  int live = 0;
+  for (int i = 0; i < MAX_SLOTS; i++) live += slots[i].valid() && links[i].st == Link::Live;
   drawListHeader("REGISTERED", nullptr);
   drawHeaderButton(R_WIFI, "WIFI", wifiOn && wifiConnected() ? C_GREEN : C_OFF, wifiOn && wifiConnected() ? C_BG : C_TEXT);
   drawHeaderButton(R_ADD, "+ ADD", registeredCount() < slotLimit ? C_BLUE : C_OFF, C_TEXT);
@@ -1984,7 +1987,13 @@ static void renderRegistered() {
     canvas.setFont(&fHdr.font);
     canvas.setTextColor(C_TEXT);
     canvas.setTextDatum(textdatum_t::middle_left);
-    canvas.drawString("MAX " + String(slotLimit), REG_X + 10, cy + 1);
+    canvas.drawString("MAX " + String(slotLimit), REG_X + 10, y + 14);
+    char inf[32];  // connected now, and the free memory (a full house needs some)
+    snprintf(inf, sizeof(inf), "%d ON  %uk free", live, (unsigned)(ESP.getFreeHeap() / 1024));
+    canvas.setFont(&fLbl.font);
+    canvas.setTextColor(C_SUB);
+    canvas.drawString(inf, REG_X + 10, y + 33);
+    canvas.setTextColor(C_TEXT);
     canvas.fillRoundRect(MAXROW_MINUS_X, y + 6, MAXROW_BTN_W, h - 12, 6, slotLimit > max(1, registeredCount()) ? C_OFF : C_LINE);
     canvas.fillRoundRect(MAXROW_PLUS_X, y + 6, MAXROW_BTN_W, h - 12, 6, slotLimit < MAX_SLOTS ? C_OFF : C_LINE);
     canvas.setTextDatum(textdatum_t::middle_center);
@@ -2018,6 +2027,7 @@ static void renderRegistered() {
     canvas.fillCircle(REG_X + 44, y + 33, 4, dot);
     String sub = (capWh[i] ? String(capWh[i]) + "Wh" : String("CAP --")) + "  " + String((int)sbAC[i]) + "/" +
                  String((int)sbDC[i]) + "W";
+    if (links[i].st != Link::Live || strcmp(links[i].conn, "CONNECTED") != 0) sub = String(links[i].conn);  // why not connected
     canvas.drawString(sub, REG_X + 52, y + 33);
     // buttons
     bool armed = delConfirm == i && millis() < delConfirmUntil;
