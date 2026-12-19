@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "bluetti_crypto.h"
+#include <mbedtls/md5.h>
 
 // The build must match MAX_SLOTS (platformio.ini build_flags). Without these
 // a build with an old platformio.ini registers 9 but connects only 4 or 5.
@@ -110,6 +111,7 @@ struct Status {
   int packTemp = -100; // battery temperature in C (raw 6007 - 41); -100 = unknown
   int ledMode = -1;    // 2007 built-in light: 0 off, 1 cool white, 2 warm white, 3 SOS; -1 none
   bool hasLed = false;
+  bool locked = false;  // waiting for its Bluetooth password
 };
 static const char *flash = nullptr;              // short error shown in the header
 static volatile bool errorSoundPending = false;  // set by the Bluetooth task, played by the UI
@@ -378,6 +380,8 @@ static int nextSlot(int from) {
   return -1;
 }
 
+static void lockSave(int i, bool on);  // Bluetooth password lock (below)
+
 // Register into the lowest free number. Returns the slot, -1 when the limit is reached.
 static int registerDevice(const Device &d) {
   int existing = slotOf(d.addr);
@@ -390,6 +394,7 @@ static int registerDevice(const Device &d) {
       if (activeSlot < 0) activeSlot = i;
       saveSlots();
       resetStandby(i);  // a new station starts from the standard values
+      lockSave(i, true);  // ask for its Bluetooth password, if it has one
       return i;
     }
   return -1;
@@ -651,9 +656,9 @@ static bool pumpRx(Link &L, Bytes &frame) {
           break;
         case BluettiCrypto::Result::Ready:
           Serial.printf("[ble %s] encrypted session ready\n", L.dev.addr.c_str());
-          setSt(L, Link::Live);
+          L.nextPoll = millis() + SESSION_SETTLE_MS;  // before Live: the poll loop may look right away
           setConn(L, "CONNECTED");
-          L.nextPoll = millis() + SESSION_SETTLE_MS;
+          setSt(L, Link::Live);
           break;
         case BluettiCrypto::Result::Data:
           frame = std::move(out);
@@ -687,19 +692,6 @@ static const uint32_t BLE_HANG_MS = 120000;
 
 static uint32_t respTimeoutMs = RESPONSE_TIMEOUT_MS;  // shorter while dumping
 static bool quietModbus = false;  // no per-register error lines while dumping
-
-// While one station is being read (up to 3 s per read), a station in the
-// middle of its key exchange must still get its replies: the unit ends the
-// link (code 531) if it waits too long, and a late reply can leave the two
-// sides with different keys. So every wait also serves the key exchanges.
-static void serveHandshakes(const Link *except) {
-  for (int i = 0; i < MAX_SLOTS; i++) {
-    Link &H = links[i];
-    if (&H == except || H.st != Link::Handshake || !H.client || !H.client->isConnected()) continue;
-    Bytes ignored;
-    pumpRx(H, ignored);
-  }
-}
 
 static bool transact(Link &L, const Bytes &req, Bytes &frame) {
   uint16_t addr = (req[2] << 8) | req[3];
@@ -744,7 +736,6 @@ static bool transact(Link &L, const Bytes &req, Bytes &frame) {
       }
       return true;
     }
-    serveHandshakes(&L);
     delay(5);
   }
   if (!quietModbus) Serial.printf("[modbus %s] timeout (reg %u)\n", L.dev.addr.c_str(), addr);
@@ -834,6 +825,240 @@ static void watchTick(Link &L) {
 
 static void pollFailed(Link &L, bool any);
 
+// ---- Bluetooth password (R7-R9), as on the Tab5 ----
+// A newly registered station stays locked (only R7-R9 is read, nothing is
+// shown or switched) until its 6-character password is typed on the keypad,
+// or it turns out to have none, or it matches the common password. The
+// password itself is never stored here; the common one only as an MD5.
+static const uint16_t REG_PW = 7;
+// Recovery password: only its MD5 is in the firmware. Typed at the keypad it
+// unlocks without the station's own password (and never changes the station).
+static const uint8_t RECOVERY_MD5[16] = {0xb3, 0x58, 0xd1, 0x29, 0x76, 0x77, 0xae, 0x4e,
+                                         0x2c, 0x21, 0xdf, 0x74, 0x4e, 0x43, 0x34, 0x03};
+static void md5Of(const String &s, uint8_t out[16]) {
+  mbedtls_md5_ret((const unsigned char *)s.c_str(), s.length(), out);
+}
+static bool isRecovery(const String &s) {
+  if (!s.length()) return false;
+  uint8_t h[16];
+  md5Of(s, h);
+  return memcmp(h, RECOVERY_MD5, 16) == 0;
+}
+static uint8_t commonMd5[16];
+static bool commonSet = false;
+static void loadCommonPw() {
+  Preferences p;
+  p.begin("btcpw", true);
+  commonSet = p.getBytes("h", commonMd5, 16) == 16;
+  p.end();
+}
+static void setCommonPw(const String &pw) {
+  if (isRecovery(pw)) return;
+  Preferences p;
+  p.begin("btcpw", false);
+  if (pw.length()) {
+    md5Of(pw, commonMd5);
+    commonSet = true;
+    p.putBytes("h", commonMd5, 16);
+  } else {
+    commonSet = false;
+    p.remove("h");
+  }
+  p.end();
+}
+// R7-R9 hold 6 bytes of text; current firmware swaps the two bytes of each register
+static bool pwDecode(const Bytes &regs, bool plain, String &out) {
+  out = "";
+  if (regs.empty() || regs.size() % 2) return false;
+  bool ended = false;
+  for (size_t i = 0; i < regs.size(); i++) {
+    uint8_t c = regs[plain ? i : (i ^ 1)];
+    if (c == 0) {
+      ended = true;
+      continue;
+    }
+    if (ended || c < 0x21 || c > 0x7e) {
+      out = "";
+      return false;
+    }
+    out += (char)c;
+  }
+  return true;
+}
+static Bytes pwEncode(const String &pw, bool plain) {
+  Bytes r(6, 0);
+  for (size_t i = 0; i < pw.length() && i < 6; i++) r[plain ? i : (i ^ 1)] = (uint8_t)pw[i];
+  return r;
+}
+static bool pwIsCommon(const Bytes &regs) {
+  if (!commonSet) return false;
+  String a;
+  uint8_t h[16];
+  for (int pl = 0; pl < 2; pl++)
+    if (pwDecode(regs, pl, a) && a.length()) {
+      md5Of(a, h);
+      if (memcmp(h, commonMd5, 16) == 0) return true;
+    }
+  return false;
+}
+static bool slotLocked[MAX_SLOTS];
+static void lockSave(int i, bool on) {
+  slotLocked[i] = on;
+  Preferences p;
+  p.begin("btlock", false);
+  char k[4] = {'l', (char)('0' + i), 0};
+  p.putBool(k, on);
+  p.end();
+}
+static void loadLocks() {
+  Preferences p;
+  p.begin("btlock", true);
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    char k[4] = {'l', (char)('0' + i), 0};
+    slotLocked[i] = p.getBool(k, false);
+  }
+  p.end();
+}
+// 1 = a password is set, 0 = none, -1 = this model has no such registers, -2 = no answer
+static int pwRead(Link &L, Bytes &regs) {
+  if (!readRegisters(L, REG_PW, 3, regs)) return -2;
+  String a, b;
+  bool okA = pwDecode(regs, false, a), okB = pwDecode(regs, true, b);
+  if (!okA && !okB) return -1;
+  return a.length() || b.length() ? 1 : 0;
+}
+static bool writeRegs(Link &L, uint16_t addr, const Bytes &data) {  // function 0x10
+  uint16_t n = data.size() / 2;
+  Bytes req = {0x01, 0x10, (uint8_t)(addr >> 8), (uint8_t)addr, (uint8_t)(n >> 8), (uint8_t)n, (uint8_t)data.size()};
+  req.insert(req.end(), data.begin(), data.end());
+  Bytes frame;
+  return transact(L, withCrc(req), frame);
+}
+
+// keypad / web -> BLE task: one request at a time
+enum PwOp : uint8_t { PW_UNLOCK, PW_SET };
+enum PwRes : uint8_t { PWR_IDLE, PWR_BUSY, PWR_OK, PWR_WRONG, PWR_WAIT, PWR_FAILED };
+static volatile int pwReqSlot = -1;
+static volatile PwOp pwReqOp = PW_UNLOCK;
+static char pwReqCur[24], pwReqNext[8];
+static volatile PwRes pwResult = PWR_IDLE;
+static int pwWrong[MAX_SLOTS];
+static uint32_t pwWaitUntil[MAX_SLOTS];
+static int pwMiss[MAX_SLOTS];
+
+static bool pwRequest(int slot, PwOp op, const String &cur, const String &next) {
+  if (slot < 0 || slot >= MAX_SLOTS || pwReqSlot >= 0) return false;
+  memset(pwReqCur, 0, sizeof(pwReqCur));
+  memset(pwReqNext, 0, sizeof(pwReqNext));
+  strncpy(pwReqCur, cur.c_str(), sizeof(pwReqCur) - 1);
+  strncpy(pwReqNext, next.c_str(), sizeof(pwReqNext) - 1);
+  pwReqOp = op;
+  pwResult = PWR_BUSY;
+  pwReqSlot = slot;
+  return true;
+}
+
+static void pwUnlock(int i) {
+  lockSave(i, false);
+  Lock l;
+  links[i].status.locked = false;
+  setConn(links[i], "CONNECTED");
+}
+
+static PwRes pwRun(Link &L, PwOp op, const String &cur, const String &next) {
+  int i = (int)(&L - links);
+  bool recovery = isRecovery(cur);
+  if (!recovery && (int32_t)(pwWaitUntil[i] - millis()) > 0) return PWR_WAIT;
+  Bytes regs;
+  int st = pwRead(L, regs);
+  if (st == -2) return PWR_FAILED;
+  bool plain = false;
+  if (st == 1 && !recovery) {
+    String a;
+    bool m = pwDecode(regs, false, a) && a == cur;
+    if (!m) {
+      plain = true;
+      m = pwDecode(regs, true, a) && a == cur;
+    }
+    if (!m) {
+      plain = false;
+      if (++pwWrong[i] >= 5) {  // five wrong tries: 30 s pause
+        pwWrong[i] = 0;
+        pwWaitUntil[i] = millis() + 30000;
+        return PWR_WAIT;
+      }
+      return PWR_WRONG;
+    }
+  } else if (st == 1) {
+    String a;
+    plain = !(pwDecode(regs, false, a) && a.length());
+  }
+  pwWrong[i] = 0;
+  if (op == PW_UNLOCK) {
+    pwUnlock(i);
+    return PWR_OK;
+  }
+  if (st < 0) return PWR_FAILED;  // never write where no password was recognised
+  Bytes want = pwEncode(next, plain), back;
+  for (int t = 0; t < 2; t++) {
+    writeRegs(L, REG_PW, want);
+    delay(300);  // the station applies it in the background
+    if (readRegisters(L, REG_PW, 3, back) && back == want) {  // trust the read-back
+      Serial.printf("[pw No.%d] password %s\n", i + 1, next.length() ? "changed" : "removed");
+      if (slotLocked[i]) pwUnlock(i);
+      return PWR_OK;
+    }
+  }
+  String old;
+  pwDecode(regs, plain, old);
+  writeRegs(L, REG_PW, pwEncode(old, plain));  // best effort: put the old one back
+  return PWR_FAILED;
+}
+
+static void pwService(Link &L) {
+  if (pwReqSlot != (int)(&L - links)) return;
+  String cur = pwReqCur, next = pwReqNext;
+  memset(pwReqCur, 0, sizeof(pwReqCur));
+  memset(pwReqNext, 0, sizeof(pwReqNext));
+  PwRes res = pwRun(L, pwReqOp, cur, next);
+  pwReqSlot = -1;
+  pwResult = res;
+  requestRender();
+}
+
+// A locked station is only asked for R7-R9 (which also keeps the link up).
+// True while it stays locked.
+static bool pwGate(Link &L) {
+  int i = (int)(&L - links);
+  if (!slotLocked[i]) return false;
+  Bytes regs, p;
+  int st = pwRead(L, regs);
+  if (st == -2) {
+    if (++pwMiss[i] < 3) return true;
+    pwMiss[i] = 0;
+    // silent on R7 but answering normal reads = a model without these registers
+    if (!readRegisters(L, L.v1 ? 10 : 100, 1, p)) {
+      L.nRead++;
+      dropLink(L);
+      return true;
+    }
+    st = -1;
+  }
+  pwMiss[i] = 0;
+  if (st <= 0 || pwIsCommon(regs)) {
+    Serial.printf("[pw No.%d] %s: unlocked\n", i + 1,
+                  st == 0 ? "no password set" : st < 0 ? "no password on this model" : "common password");
+    pwUnlock(i);
+    return false;
+  }
+  {
+    Lock l;
+    L.status.locked = true;
+  }
+  setConn(L, "PASSWORD");
+  return true;
+}
+
 // Old register layout (AC200L, AC300, EB3A, AC240 ...), as on the Tab5:
 // R10-21 model (plain ASCII), R36 DC in, R37 AC in, R38 AC out, R39 DC out,
 // R43 SOC; R3007 AC on, R3008 DC on. No pack V/A here, so the energy meter
@@ -913,6 +1138,8 @@ static void pollV1(Link &L) {
 }
 
 static void poll(Link &L) {
+  pwService(L);
+  if (pwGate(L)) return;
   if (L.v1) {
     pollV1(L);
     return;
@@ -1453,26 +1680,8 @@ static void bleStep() {
         }
         break;
       }
-      case Link::Handshake: {
-        Bytes ignored;
-        pumpRx(L, ignored);
-        if (!L.client->isConnected()) {
-          L.nLost++;
-          L.lastLost = L.client->getLastError();
-          setSt(L, Link::Off);
-          setConn(L, "SEARCHING");
-        } else if (!L.challengeSeen && millis() - L.stSince > CHALLENGE_WAIT_MS) {
-          Serial.println("[ble] no challenge, assuming unencrypted device");
-          setSt(L, Link::Live);
-          setConn(L, "CONNECTED");
-          L.nextPoll = millis();
-        } else if (millis() - L.stSince > HANDSHAKE_TIMEOUT_MS) {
-          Serial.println("[ble] handshake timeout");
-          L.nHs++;
-          dropLink(L);
-        }
+      case Link::Handshake:  // keyTask has it until it is Live or Off
         break;
-      }
       case Link::Live:
         if (!L.client->isConnected()) {
           L.nLost++;
@@ -1487,7 +1696,7 @@ static void bleStep() {
           L.retryAt = millis() + 1000;
           break;
         }
-        if (due(L.nextPoll) && !anyHandshake) {  // a key exchange in progress goes first
+        if (due(L.nextPoll)) {
           L.nextPoll = millis() + pollInterval(L);
           poll(L);
         }
@@ -1503,6 +1712,40 @@ static void bleTask(void *) {
   for (;;) {
     bleBeat = millis();
     bleStep();
+  }
+}
+
+// Key exchanges, as on the Tab5: answered the moment the unit's message
+// arrives, whatever the poll loop is doing (a read can wait up to 3 s, and a
+// unit kept waiting in the middle of its key exchange ends the link - code
+// 531 - or ends up with a different key). Only this task touches a link while
+// it is in Handshake; it hands the link over as Live (or drops it).
+static void keyTask(void *) {
+  for (;;) {
+    for (int i = 0; i < MAX_SLOTS; i++) {
+      Link &L = links[i];
+      if (L.st != Link::Handshake || !L.client) continue;
+      Bytes ignored;
+      pumpRx(L, ignored);  // answers the key exchange; sets Live when it is done
+      if (L.st != Link::Handshake) continue;
+      if (!L.client->isConnected()) {
+        L.nLost++;
+        L.lastLost = L.client->getLastError();
+        setSt(L, Link::Off);
+        setConn(L, "SEARCHING");
+        L.retryAt = millis() + 1000;
+      } else if (!L.challengeSeen && millis() - L.stSince > CHALLENGE_WAIT_MS) {
+        Serial.println("[ble] no challenge, assuming unencrypted device");
+        L.nextPoll = millis();
+        setConn(L, "CONNECTED");
+        setSt(L, Link::Live);
+      } else if (millis() - L.stSince > HANDSHAKE_TIMEOUT_MS) {
+        Serial.println("[ble] handshake timeout");
+        L.nHs++;
+        dropLink(L);
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
   }
 }
 
@@ -2204,6 +2447,7 @@ static void renderRegistered() {
       snprintf(dg, sizeof(dg), "c%u r%u k%u h%u l%u:%d f%u:%d", K.nConn, K.nRead, K.nKey, K.nHs, K.nLost, K.lastLost,
                K.nFail, K.lastFail);
       if (regDiag) sub = dg;
+      else if (K.st == Link::Live && slotLocked[i]) sub = "PASSWORD: TAP HERE";
       else if (K.st != Link::Live || strcmp(K.conn, "CONNECTED") != 0) sub = String(K.conn);
     }
     canvas.drawString(sub, REG_X + 52, y + 33);
@@ -2509,6 +2753,91 @@ static void capacityPress(int x, int y, bool repeat) {
   }
 }
 
+static void sndError();
+// ---- Bluetooth password keypad (a locked station's row on the REGISTERED page) ----
+static int pwEdit = -1;   // slot being unlocked, -1 = closed
+static String pwTyped;
+static bool pwWaiting = false;  // OK pressed, waiting for the station's answer
+static const int PK_X0 = 8, PK_W = 98, PK_GAP = 5, PK_Y0 = 74, PK_H = 38;
+static const char *const PK_KEYS[12] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "DEL", "0", "OK"};
+
+static void openPwEditor(int i) {
+  pwEdit = i;
+  pwTyped = "";
+  pwWaiting = false;
+}
+
+static void renderPassword() {
+  int i = pwEdit;
+  drawBadge(8, 18, i + 1, C_BLUE, C_TEXT);
+  canvas.setFont(&fHdr.font);
+  canvas.setTextColor(C_TEXT);
+  canvas.setTextDatum(textdatum_t::middle_left);
+  canvas.drawString(deviceLabel(slots[i]), 38, 18);
+  canvas.setFont(&fLbl.font);
+  canvas.setTextColor(C_SUB);
+  canvas.setTextDatum(textdatum_t::middle_right);
+  canvas.drawString("BLUETOOTH PASSWORD", 312, 18);
+  canvas.fillRoundRect(PK_X0, 36, 304, 32, 8, C_CARD);
+  canvas.setFont(&fBtn.font);
+  canvas.setTextDatum(textdatum_t::middle_center);
+  canvas.setTextColor(pwWaiting ? C_AMBER : C_TEXT);
+  canvas.drawString(pwWaiting ? String("CHECKING...") : pwTyped.length() ? pwTyped : String("------"), 160, 53);
+  canvas.setFont(&fHdr.font);
+  for (int k = 0; k < 12; k++) {
+    int x = PK_X0 + (k % 3) * (PK_W + PK_GAP), y = PK_Y0 + (k / 3) * (PK_H + PK_GAP);
+    bool ok = k == 11, del = k == 9;
+    canvas.fillRoundRect(x, y, PK_W, PK_H, 8, ok ? (pwTyped.length() == 6 ? C_GREEN : C_OFF) : del ? C_OFF : C_CARD);
+    canvas.setTextColor(ok && pwTyped.length() == 6 ? C_BG : C_TEXT);
+    canvas.drawString(PK_KEYS[k], x + PK_W / 2, y + PK_H / 2 + 1);
+  }
+  drawListFlash();
+}
+
+static void passwordPress(int x, int y) {
+  if (pwEdit < 0 || pwWaiting) return;
+  if (y < PK_Y0) {  // tap the name / field: close without unlocking
+    sndTap();
+    pwEdit = -1;
+    requestRender();
+    return;
+  }
+  int col = (x - PK_X0) / (PK_W + PK_GAP), rw = (y - PK_Y0) / (PK_H + PK_GAP);
+  if (col < 0 || col > 2 || rw < 0 || rw > 3) return;
+  int k = rw * 3 + col;
+  if (k == 9) {
+    if (pwTyped.length()) pwTyped.remove(pwTyped.length() - 1);
+  } else if (k == 11) {
+    if (pwTyped.length() != 6 || !pwRequest(pwEdit, PW_UNLOCK, pwTyped, "")) {
+      sndError();
+      return;
+    }
+    pwWaiting = true;
+  } else if (pwTyped.length() < 6) {
+    pwTyped += PK_KEYS[k];
+  }
+  sndTap();
+  requestRender();
+}
+
+// the BLE task answered: show it, close on success
+static void pwCheckResult() {
+  if (!pwWaiting || pwResult == PWR_BUSY) return;
+  PwRes res = pwResult;
+  pwResult = PWR_IDLE;
+  pwWaiting = false;
+  pwTyped = "";
+  flash = res == PWR_OK ? "UNLOCKED" : res == PWR_WRONG ? "WRONG PASSWORD" : res == PWR_WAIT ? "WAIT 30 s" : "NO ANSWER: TRY AGAIN";
+  flashUntil = millis() + 3000;
+  if (res == PWR_OK) {
+    sndTap();
+    pwEdit = -1;
+  } else {
+    sndError();
+  }
+  requestRender();
+}
+
 // Firmware version: shown on the splash and in the serial log
 #define FW_VER "2026-12-19c"
 
@@ -2535,6 +2864,7 @@ static void render() {
   Lock l;
   canvas.fillScreen(C_BG);
   if (splashUntil && (int32_t)(splashUntil - millis()) > 0) renderSplash();
+  else if (listOpen && pwEdit >= 0) renderPassword();
   else if (listOpen && capEdit >= 0) renderCapacity();
   else if (listOpen && sbEdit >= 0) renderStandby();
   else if (listOpen) renderList();
@@ -2891,7 +3221,7 @@ static void handleRoot() {
   const char *ln[] = {"明るさ2", "明るさ5", "明るさ8", "全灯(10)"};
   for (int k = 0; k < 4; k++)
     h += "<a class=b href='/api/extlight?level=" + String(lv[k]) + "'>" + ln[k] + "</a>";
-  h += "<p><a href='/'>更新</a> ・ <a href='/settings'>設定</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
+  h += "<p><a href='/'>更新</a> ・ <a href='/settings'>設定</a> ・ <a href='/password'>パスワード</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
        "<a href='/shortcuts'>ショートカット</a> ・ <a href='/wifi'>Wi-Fi 設定</a></p>"
        "<script>fetch('/api/time?epoch='+Math.floor(Date.now()/1000))</script></body></html>";
   web.send(200, "text/html; charset=utf-8", h);
@@ -3066,6 +3396,7 @@ static void openList() {
   listScroll = 0;
   sbEdit = -1;
   capEdit = -1;
+  pwEdit = -1;
   delConfirm = -1;
   listPage = registeredCount() ? PAGE_REG : PAGE_NEAR;
   listOpen = true;
@@ -3210,6 +3541,16 @@ static void listTap(int x, int y) {
     }
     if (i < 0 || i >= regRows()) return;
     if (regDiag) return;  // counts on screen: rows have no buttons
+    if (slots[i].valid() && slotLocked[i] && x < CAP_X - 3) {  // waiting for its password
+      sndTap();
+      if (links[i].st == Link::Live) openPwEditor(i);
+      else {
+        flash = "CONNECT FIRST";
+        flashUntil = millis() + 3000;
+      }
+      requestRender();
+      return;
+    }
     if (!slots[i].valid()) {  // empty row: go and pick a station
       sndTap();
       showPage(PAGE_NEAR);
@@ -3381,6 +3722,11 @@ static void handleInput() {
     return;
   }
 
+  if (onList && pwEdit >= 0) {  // password keypad: act on press
+    pwCheckResult();
+    if (tapped) passwordPress(tx, ty);
+    return;
+  }
   if (onList && (sbEdit >= 0 || capEdit >= 0)) {  // editors: act on press, repeat while held
     static uint32_t nextRepeat = 0;
     bool cap = capEdit >= 0;
@@ -3949,6 +4295,67 @@ static void sdPageTap(int x, int y) {
   requestRender();
 }
 
+static String htmlEsc(const String &s);
+// ---- Bluetooth password page: unlock / change a station's password, common password ----
+static String pwResText(PwRes r) {
+  switch (r) {
+    case PWR_OK: return "できました。";
+    case PWR_WRONG: return "パスワードが違います。";
+    case PWR_WAIT: return "5回まちがえたので、30秒待ってからやり直してください。";
+    case PWR_FAILED: return "号機から返事がないか、変更を受け付けませんでした。もう一度試してください。";
+    default: return "";
+  }
+}
+static void passwordPage(const String &msg);
+static void handlePasswordForm() { passwordPage(""); }
+static void handlePasswordSave() {
+  String msg;
+  if (web.hasArg("common")) {
+    String c = web.arg("common");
+    if (c.length() && c.length() != 6) msg = "共通パスワードは6文字にしてください。";
+    else {
+      setCommonPw(c);
+      msg = c.length() ? "共通パスワードを保存しました（本体には暗号化した形だけを保存します）。" : "共通パスワードを消しました。";
+    }
+  } else {
+    int n = web.arg("st").toInt();
+    String cur = web.arg("cur"), next = web.arg("next");
+    bool set = web.arg("op") == "set";
+    if (n < 1 || n > MAX_SLOTS || !slots[n - 1].valid()) msg = "号機を選んでください。";
+    else if (set && next.length() && next.length() != 6) msg = "新しいパスワードは6文字にしてください（空にすると解除）。";
+    else if (links[n - 1].st != Link::Live) msg = "その号機はまだつながっていません。";
+    else if (!pwRequest(n - 1, set ? PW_SET : PW_UNLOCK, cur, next)) msg = "ほかの操作の途中です。少し待ってからやり直してください。";
+    else {
+      uint32_t t0 = millis();
+      while (pwResult == PWR_BUSY && millis() - t0 < 15000) delay(50);
+      msg = pwResult == PWR_BUSY ? "時間切れです。もう一度試してください。" : pwResText(pwResult);
+      if (pwResult != PWR_BUSY) pwResult = PWR_IDLE;
+    }
+  }
+  passwordPage(msg);
+}
+static void passwordPage(const String &msg) {
+  String h = PAGE_HEAD;
+  h += "<h2>Bluetooth パスワード</h2>";
+  if (msg.length()) h += "<p><b>" + htmlEsc(msg) + "</b></p>";
+  h += "<p class=s>BLUETTI アプリで設定した6文字のパスワードです。パスワードのある号機は、登録したあと入力するまで表示も操作もしません。パスワードそのものは本体に保存しません。</p>";
+  h += "<form method=post><select name=st>";
+  for (int i = 0; i < MAX_SLOTS; i++)
+    if (slots[i].valid())
+      h += "<option value=" + String(i + 1) + ">" + String(i + 1) + "号機 " + htmlEsc(deviceLabel(slots[i])) +
+           (slotLocked[i] ? "（入力待ち）" : "") + "</option>";
+  h += "</select>今のパスワード<input name=cur type=password autocomplete=off>"
+       "<button name=op value=unlock>入力して使えるようにする</button>"
+       "新しいパスワード（6文字。空にすると解除）<input name=next maxlength=6 autocomplete=off>"
+       "<button class=off name=op value=set>号機のパスワードを変える</button></form>";
+  h += "<h3>共通パスワード</h3><p class=s>全部の号機を同じパスワードにしているとき、ここに入れておくと、登録した号機が自動で使えるようになります。</p>"
+       "<form method=post>共通パスワード（6文字。空にすると消す）<input name=common type=password maxlength=6 autocomplete=off>"
+       "<button>保存</button></form>";
+  h += String("<p class=s>共通パスワード：") + (commonSet ? "設定あり" : "なし") + "</p>";
+  h += "<p><a href='/'>戻る</a></p></body></html>";
+  web.send(200, "text/html; charset=utf-8", h);
+}
+
 // ---- web pages for settings, SD and shortcuts ----
 static String htmlEsc(const String &s) {
   String o;
@@ -3967,7 +4374,7 @@ static String htmlEsc(const String &s) {
 static void sendPage(const String &body) {
   String h = PAGE_HEAD;
   h += body;
-  h += "<p><a href='/'>操作</a> ・ <a href='/settings'>設定</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
+  h += "<p><a href='/'>操作</a> ・ <a href='/settings'>設定</a> ・ <a href='/password'>パスワード</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
        "<a href='/shortcuts'>ショートカット</a></p></body></html>";
   web.send(200, "text/html; charset=utf-8", h);
 }
@@ -4845,6 +5252,8 @@ static void handleShortcuts() {
 }
 
 static void sdWebRoutes() {
+  web.on("/password", HTTP_GET, handlePasswordForm);
+  web.on("/password", HTTP_POST, handlePasswordSave);
   web.on("/settings", HTTP_GET, handleSettingsForm);
   web.on("/settings", HTTP_POST, handleSettingsSave);
   web.on("/sd", HTTP_GET, handleSdPage);
@@ -4923,6 +5332,8 @@ void setup() {
     loadSlots();
   }
   loadStandby();
+  loadLocks();
+  loadCommonPw();
   loadEnergyMode();
   loadBrightMode();
   if (restored) {
@@ -4978,6 +5389,7 @@ void setup() {
   scan->setInterval(100);
   scan->setWindow(99);
   xTaskCreatePinnedToCore(bleTask, "ble", 16 * 1024, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(keyTask, "blekey", 16 * 1024, nullptr, 2, nullptr, 0);  // key exchanges (ECDH needs stack)
 
   loadWifi();  // Wi-Fi remote: only if a network has been set and switched on
   if (wifiOn && wifiSsid.length()) wifiApply();
