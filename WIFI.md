@@ -18,7 +18,7 @@ WI-FI 画面の **WIFI ON / OFF** で、いつでも Wi-Fi を止められます
 
 ## 3. 動作確認
 
-Safari で `http://bluetti.local`（開けなければ WI-FI 画面の ADDRESS）を開くと、状態と AC/DC ボタンが出ます。
+Safari で `http://bluetti-cores3.local`（開けなければ WI-FI 画面の ADDRESS）を開くと、状態と AC/DC ボタンが出ます。
 
 ## 4. 命令の一覧（URL）
 
@@ -36,7 +36,7 @@ Safari で `http://bluetti.local`（開けなければ WI-FI 画面の ADDRESS�
 
 ## 5. Siri 用ショートカット「電源」
 
-`http://bluetti.local/shortcuts` の「電源 を追加」からワンタップで追加できます。
+`http://bluetti-cores3.local/shortcuts` の「電源 を追加」からワンタップで追加できます。
 「Hey Siri、電源」→ 続けて次のどれかを話します。
 
 | 話す言葉 | 動作 |
@@ -46,7 +46,7 @@ Safari で `http://bluetti.local`（開けなければ WI-FI 画面の ADDRESS�
 | 残量は | 表示中の号機の状態を読み上げ（「残量」だけだと iPhone の電池残量を答えることがある） |
 | AC オン / AC オフ / DC オン / DC オフ | 表示中の号機を操作（音声では確認なし） |
 
-自分で作る場合：「テキストを音声入力」→「URLの内容を取得」`http://bluetti.local/api/voice?text=`＋「音声入力されたテキスト」→「テキストを読み上げる」。
+自分で作る場合：「テキストを音声入力」→「URLの内容を取得」`http://bluetti-cores3.local/api/voice?text=`＋「音声入力されたテキスト」→「テキストを読み上げる」。
 
 ## 6. そのほかのページ
 

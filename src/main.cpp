@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "bluetti_crypto.h"
+#include "bluetti_ota.h"
 #include <mbedtls/md5.h>
 
 // The build must match MAX_SLOTS (platformio.ini build_flags). Without these
@@ -282,7 +283,7 @@ static void resetStandby(int i) {  // standard values for the station now in slo
 // Off until a network is set. Setup: list > WIFI > SETUP starts the access
 // point BLUETTI-SETUP; the phone joins it and opens http://192.168.4.1
 static const char *SETUP_SSID = "BLUETTI-SETUP", *SETUP_PASS = "bluetti1234";
-static const char *MDNS_NAME = "bluetti";  // http://bluetti.local
+static const char *MDNS_NAME = "bluetti-cores3";  // http://bluetti-cores3.local (the Tab5 uses bluetti.local)
 static String wifiSsid, wifiPass;
 static bool wifiOn = false;     // user switch (saved)
 static bool wifiSetup = false;  // setup access point running (not saved)
@@ -305,7 +306,7 @@ static void saveWifi() {
   sdSettingsDirty = true;
 }
 
-// iCloud share links of iPhone shortcuts, offered on http://bluetti.local/shortcuts
+// iCloud share links of iPhone shortcuts, offered on http://bluetti-cores3.local/shortcuts
 static const int SC_MAX = 6;
 // the standard "電源" voice shortcut (always offered on the shortcuts page)
 static const char *SC_DEFAULT_NAME = "電源（音声操作）";
@@ -2796,7 +2797,7 @@ static void renderWifi() {
   Row rows[4] = {{"STATUS", wifiStateText()},
                  {"NETWORK", wifiSsid.length() ? wifiSsid : String("-")},
                  {"ADDRESS", ip},
-                 {"NAME", wifiConnected() ? String("bluetti.local") : String("-")}};
+                 {"NAME", wifiConnected() ? String("bluetti-cores3.local") : String("-")}};
   int n = 4;
   if (wifiSetup) {  // show how to join the setup access point instead
     rows[1] = {"JOIN", SETUP_SSID};
@@ -3095,7 +3096,7 @@ static void pwCheckResult() {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-19c"
+#define FW_VER "2026-12-19d"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -3477,7 +3478,7 @@ static void handleRoot() {
   const char *ln[] = {"明るさ2", "明るさ5", "明るさ8", "全灯(10)"};
   for (int k = 0; k < 4; k++)
     h += "<a class=b href='/api/extlight?level=" + String(lv[k]) + "'>" + ln[k] + "</a>";
-  h += "<p><a href='/'>更新</a> ・ <a href='/settings'>設定</a> ・ <a href='/password'>パスワード</a> ・ <a href='/charger'>Charger</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
+  h += "<p><a href='/'>更新</a> ・ <a href='/settings'>設定</a> ・ <a href='/password'>パスワード</a> ・ <a href='/charger'>Charger</a> ・ <a href='/update'>更新</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
        "<a href='/shortcuts'>ショートカット</a> ・ <a href='/wifi'>Wi-Fi 設定</a></p>"
        "<script>fetch('/api/time?epoch='+Math.floor(Date.now()/1000))</script></body></html>";
   web.send(200, "text/html; charset=utf-8", h);
@@ -3506,7 +3507,7 @@ static void handleWifiSave() {
   String h = PAGE_HEAD;
   h += "<h2>保存しました</h2><p>" + wifiSsid +
        " に接続します。CoreS3 の WI-FI 画面で CONNECTED と表示されたら、スマホを元のネットワークに戻して "
-       "http://bluetti.local を開いてください。</p></body></html>";
+       "http://bluetti-cores3.local を開いてください。</p></body></html>";
   web.send(200, "text/html; charset=utf-8", h);
   Serial.printf("[wifi] network set: %s\n", wifiSsid.c_str());
   wifiApplyAt = millis() + 1500;  // leave setup mode after the page has been sent
@@ -4558,6 +4559,58 @@ static void sdPageTap(int x, int y) {
 }
 
 static String htmlEsc(const String &s);
+// ---- firmware update over Wi-Fi (same as the Tab5's FIRMWARE screen) ----
+// Each station drops its encrypted session before the restart, so it takes
+// the fresh key exchange right after (called from the update task).
+extern "C" bool bluetti_ota_wifi_ok(void) { return WiFi.status() == WL_CONNECTED; }
+extern "C" void bluetti_ota_before_reboot(void) {
+  for (int i = 0; i < MAX_SLOTS; i++)
+    if (links[i].client && links[i].client->isConnected()) links[i].client->disconnect();
+}
+static void handleUpdate() {
+  String a = web.arg("a");
+  if (a == "check") bluetti_ota_check();
+  else if (a == "apply") bluetti_ota_apply();
+  else if (a == "list") bluetti_ota_list_fetch();
+  else if (a == "ver" && web.arg("v").length()) bluetti_ota_apply_version(web.arg("v").c_str());
+  ota_state_t st = bluetti_ota_state();
+  bool busy = st == OTA_CHECKING || st == OTA_UPDATING || st == OTA_DONE || bluetti_ota_list_state() == -1;
+  String h = PAGE_HEAD;
+  if (busy || a.length()) {  // keep the page up to date while something runs
+    h.replace("<title>", "<meta http-equiv=refresh content='2;url=/update'><title>");
+  }
+  h += "<h2>ファームウェアの更新</h2>";
+  h += "<p>今の版：<b>" + String(FW_VER) + "</b>（" + bluetti_ota_channel() + "・" + bluetti_ota_slot() + "）</p>";
+  if (bluetti_ota_rolled_back()) h += "<p><b>前回の更新はうまく起動しなかったので、元の版に戻しました。</b></p>";
+  switch (st) {
+    case OTA_CHECKING: h += "<p>確認しています...</p>"; break;
+    case OTA_UPTODATE: h += "<p>最新です（公開中：" + String(bluetti_ota_latest()) + "）。</p>"; break;
+    case OTA_AVAILABLE:
+      h += "<p>新しい版があります：<b>" + String(bluetti_ota_latest()) + "</b></p>"
+           "<a class=b href='/update?a=apply'>更新する（1〜2分。終わると自動で再起動）</a>";
+      break;
+    case OTA_UPDATING: h += "<p>書き込み中... " + String(bluetti_ota_progress()) + "%（電源と Wi-Fi を切らないでください）</p>"; break;
+    case OTA_DONE: h += "<p>書き込みました。再起動します。</p>"; break;
+    case OTA_ERROR: h += "<p>うまくいきませんでした：" + htmlEsc(bluetti_ota_error()) + "</p>"; break;
+    default: break;
+  }
+  if (!busy) h += "<a class=b href='/update?a=check'>新しい版を確認</a>";
+  if (strcmp(bluetti_ota_channel(), "beta") == 0 && !busy) {
+    int n = bluetti_ota_list_state();
+    if (n > 0) {
+      h += "<h3>最近の検証版（前の版に戻すとき）</h3>";
+      for (int i = 0; i < n; i++)
+        h += "<a class='b off' href='/update?a=ver&v=" + String(bluetti_ota_list_item(i)) + "'>" + bluetti_ota_list_item(i) +
+             " を入れる</a>";
+    } else {
+      h += "<a class='b off' href='/update?a=list'>最近の検証版を表示</a>";
+    }
+  }
+  h += "<p class=s>新しい版は使っていない側の場所に書き込みます。うまく書けなかったときは今の版のまま動きます。</p>";
+  h += "<p><a href='/'>戻る</a></p></body></html>";
+  web.send(200, "text/html; charset=utf-8", h);
+}
+
 // ---- Charger page: live values and, for Charger 1, the A / B reading choices ----
 static void handleCharger() {
   if (web.hasArg("t")) {  // flip one reading choice
@@ -4691,7 +4744,7 @@ static String htmlEsc(const String &s) {
 static void sendPage(const String &body) {
   String h = PAGE_HEAD;
   h += body;
-  h += "<p><a href='/'>操作</a> ・ <a href='/settings'>設定</a> ・ <a href='/password'>パスワード</a> ・ <a href='/charger'>Charger</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
+  h += "<p><a href='/'>操作</a> ・ <a href='/settings'>設定</a> ・ <a href='/password'>パスワード</a> ・ <a href='/charger'>Charger</a> ・ <a href='/update'>更新</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
        "<a href='/shortcuts'>ショートカット</a></p></body></html>";
   web.send(200, "text/html; charset=utf-8", h);
 }
@@ -5560,7 +5613,7 @@ static void handleShortcuts() {
          "追加したら「Hey Siri、電源」と呼び、続けて命令を話します。</p>";
   h += "<h3>自分で作る場合（「電源」ショートカットの中身）</h3><ol>"
        "<li>「テキストを音声入力」（言語：日本語）</li>"
-       "<li>「URLの内容を取得」 <code>http://bluetti.local/api/voice?text=</code>＋「音声入力されたテキスト」</li>"
+       "<li>「URLの内容を取得」 <code>http://bluetti-cores3.local/api/voice?text=</code>＋「音声入力されたテキスト」</li>"
        "<li>「テキストを読み上げる」（URLの内容）</li></ol>"
        "<p>「Hey Siri、電源」→ 続けて「1号機」〜「9号機」「次の号機」「残量」「AC オン」「AC オフ」「DC オン」「DC オフ」、外部照明の「明るさ0」〜「明るさ10」（0で消灯）のどれかで答えます。AC / DC は画面に表示中の号機を操作します。"
        "音声での DC オフは確認なしで実行します。</p>"
@@ -5570,6 +5623,7 @@ static void handleShortcuts() {
 
 static void sdWebRoutes() {
   web.on("/charger", HTTP_GET, handleCharger);
+  web.on("/update", HTTP_GET, handleUpdate);
   web.on("/password", HTTP_GET, handlePasswordForm);
   web.on("/password", HTTP_POST, handlePasswordSave);
   web.on("/settings", HTTP_GET, handleSettingsForm);
@@ -5651,6 +5705,9 @@ void setup() {
   }
   loadStandby();
   loadLocks();
+  bluetti_ota_set_version(FW_VER);
+  bluetti_ota_boot_check();
+  bluetti_ota_begin();
   loadCommonPw();
   loadEnergyMode();
   loadBrightMode();

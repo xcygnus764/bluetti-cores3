@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BLUETTI CoreS3 書き込み</title>
+<style>
+  table.models { width:100%; border-collapse:collapse; font-size:14px; }
+  table.models th, table.models td { padding:4px 6px; border-bottom:1px solid #1f2b38; text-align:left; }
+  table.models td:nth-child(2), table.models th:nth-child(2) { text-align:center; width:3em; }
+  table.models tr.grp td { color:#9fd4df; padding-top:10px; border-bottom:none; }
+  table.models .ok { color:#5fd38a; } table.models .tbd { color:#f0c040; } table.models .ng { color:#f07070; }
+  body { font-family: system-ui, "Hiragino Kaku Gothic ProN", sans-serif;
+         max-width: 640px; margin: 40px auto; padding: 0 20px; line-height: 1.7;
+         background: #0b0f17; color: #e6f2f0; }
+  h1 { color: #2fe6d6; font-size: 1.5rem; }
+  .card { background: #111826; border: 1px solid #24505f; border-radius: 12px;
+          padding: 20px; margin: 20px 0; }
+  code { background: #0b1420; padding: 2px 6px; border-radius: 4px; color: #9fd4df; }
+  .warn { color: #f5b53a; }
+  esp-web-install-button { --esp-tools-button-color: #0b0f17;
+                           --esp-tools-button-text-color: #2fe6d6; }
+  button.act { background: #06261b; color: #3ef0a8; border: 2px solid #3ef0a8;
+               border-radius: 10px; padding: 14px 28px; font-size: 1.1rem; cursor: pointer; }
+  ol { padding-left: 1.2em; }
+</style>
+</head>
+<body>
+  <h1>BLUETTI CoreS3</h1>
+  <p style="color:#9fd4df; margin-top:-8px">BLUETTI コントローラー（M5Stack CoreS3）— 書き込みページ</p>
+  <p>この最初の1回だけ、パソコンからUSBで書き込みます。以降のアップデートは、Wi-Fi につないだ CoreS3 の更新ページ（http://bluetti-cores3.local/update）から行えます。</p>
+
+  <div class="card">
+    <h2>対応機種</h2>
+    <p style="font-size:13px">○ 対応（動作確認済み）／ △ 一部対応・未確認／ × 非対応</p>
+        <table class="models"><thead><tr><th>機種</th><th>CoreS3</th><th>備考</th></tr></thead><tbody>
+      <tr class="grp"><td colspan="3">CoreS3 で確認済み</td></tr>
+      <tr><td>AORA10</td><td class="ok">○</td><td></td></tr>
+      <tr><td>AORA300（Elite 300）</td><td class="ok">○</td><td></td></tr>
+      <tr><td>AC2A</td><td class="ok">○</td><td></td></tr>
+      <tr><td>AC60</td><td class="ok">○</td><td></td></tr>
+      <tr><td>AC70</td><td class="ok">○</td><td></td></tr>
+      <tr class="grp"><td colspan="3">Tab5 で確認済み・CoreS3 は確認中</td></tr>
+      <tr><td>AORA30mini / AORA30 V2 / AORA80 / AORA100 / AORA100mini / AORA100 V2</td><td class="tbd">△</td><td></td></tr>
+      <tr><td>AORA200 V2（Elite 200 V2）/ Apex 300</td><td class="tbd">△</td><td></td></tr>
+      <tr><td>AC50B / AC60P / AC200L / AC240 / EB3A</td><td class="tbd">△</td><td>AC200L の拡張バッテリーは PACK ボタンで切替</td></tr>
+      <tr><td>Handsfree 1 / 2 / Pioneer Na</td><td class="tbd">△</td><td></td></tr>
+      <tr><td>Charger 1 / Charger 2</td><td class="tbd">△</td><td>Tab5 でもテスト中</td></tr>
+      <tr class="grp"><td colspan="3">非対応</td></tr>
+      <tr><td>FridgePower</td><td class="ng">×</td><td>未対応</td></tr>
+      </tbody></table>
+    <p class="warn">CoreS3 1台で同時につながるのは最大9台です（REGISTERED 画面の MAX で1〜9に設定）。</p>
+  </div>
+
+  <div class="card">
+    <h2>書き込み</h2>
+    <ol>
+      <li>パソコンの <b>Chrome か Edge</b> でこのページを開く（スマホ・Safari・Firefox は非対応）</li>
+      <li>CoreS3 をUSB-Cでパソコンにつなぐ</li>
+      <li>下のボタンを押し、出てきた一覧から CoreS3 のポートを選ぶ</li>
+    </ol>
+        <p style="text-align:center; margin-top:24px">
+      <esp-web-install-button manifest="manifest-release.json">
+        <button class="act" slot="activate">書き込む (INSTALL)</button>
+        <span slot="unsupported">このブラウザは未対応です。Chrome か Edge で開いてください。</span>
+        <span slot="not-allowed">安全な接続(HTTPS)が必要です。</span>
+      </esp-web-install-button>
+    </p>
+    <p class="warn">※ 登録済みの号機・容量などの設定は残ります。書き込み中はUSBを抜かないでください。</p>
+  </div>
+
+  <div class="card">
+    <h2>うまくいかないとき</h2>
+    <ul>
+      <li>ポート一覧に出ない → USBケーブルを替える（データ通信対応のもの）／別のUSBポート</li>
+      <li>ポートが出ても書き込みが始まらない → CoreS3 の電源ボタン横のリセットを長押しして緑のLEDが点いたら、もう一度ボタンを押す（書き込みモード）</li>
+      <li>途中で失敗しても、もう一度このページから書き込めば直ります（USBで焼ける限り、文鎮にはなりません）</li>
+    </ul>
+  </div>
+
+  <script type="module"
+    src="https://cdn.jsdelivr.net/npm/tasmota-esp-web-tools@12/dist/web/install-button.js"></script>
+</body>
+</html>

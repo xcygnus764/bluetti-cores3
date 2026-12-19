@@ -1,0 +1,13 @@
+{
+  "name": "BLUETTI CoreS3",
+  "version": "release",
+  "new_install_prompt_erase": false,
+  "builds": [
+    {
+      "chipFamily": "ESP32-S3",
+      "parts": [
+        { "path": "ota/release/bluetti-cores3-merged.bin", "offset": 0 }
+      ]
+    }
+  ]
+}
