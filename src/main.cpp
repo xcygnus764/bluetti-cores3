@@ -83,7 +83,7 @@ static volatile bool needRender = true;
 static void requestRender() { needRender = true; }
 static volatile bool listOpen = false;  // station list screen is shown
 enum ListPage : uint8_t { PAGE_REG, PAGE_NEAR, PAGE_WIFI, PAGE_SD };
-static volatile ListPage listPage = PAGE_REG;  // registered No.1-4 / nearby stations
+static volatile ListPage listPage = PAGE_REG;  // registered stations / nearby stations
 
 struct Status {
   bool valid = false;
@@ -117,8 +117,11 @@ struct Device {
 static std::vector<Device> found;  // everything seen while scanning (no limit)
 static Preferences prefs;
 
-// ---- registered stations: slots No.1-No.4 (index 0-3), kept in flash ----
-static const int MAX_SLOTS = 4;
+// ---- registered stations: slots No.1-No.10 (index 0-9), kept in flash ----
+// MAX_SLOTS is what the firmware can hold; slotLimit (set on the REGISTERED
+// page, saved) is how many the user lets it register and connect at once.
+static const int MAX_SLOTS = 10;
+static int slotLimit = MAX_SLOTS;
 static Device slots[MAX_SLOTS];
 static int activeSlot = -1;  // index of the station shown on the main screen, -1 = none
 
@@ -128,11 +131,11 @@ static int activeSlot = -1;  // index of the station shown on the main screen, -
 // the station list (W button). The rated capacity (CAP button) feeds the
 // remaining-energy meter.
 static const uint8_t SB_AC_DEFAULT = 10, SB_DC_DEFAULT = 5, SB_MAX = 99;
-static uint8_t sbAC[4] = {SB_AC_DEFAULT, SB_AC_DEFAULT, SB_AC_DEFAULT, SB_AC_DEFAULT};
-static uint8_t sbDC[4] = {SB_DC_DEFAULT, SB_DC_DEFAULT, SB_DC_DEFAULT, SB_DC_DEFAULT};
+static uint8_t sbAC[MAX_SLOTS];  // set by loadStandby()
+static uint8_t sbDC[MAX_SLOTS];
 
 static const uint32_t CAP_MAX = 99999;  // 5 digits, Wh
-static uint32_t capWh[4] = {0, 0, 0, 0};  // rated capacity, 0 = not set
+static uint32_t capWh[MAX_SLOTS] = {};  // rated capacity, 0 = not set
 
 static String modelOf(const String &name);
 static uint32_t capDefaultFor(const String &name) {  // known models
@@ -173,7 +176,7 @@ static void saveStandby(int i) {
 static void loadStandby() {
   Preferences p;
   p.begin("standby", true);
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < MAX_SLOTS; i++) {
     char k[4] = {'a', (char)('0' + i), 0};
     sbAC[i] = p.getUChar(k, SB_AC_DEFAULT);
     k[0] = 'd';
@@ -262,6 +265,7 @@ static void saveSlots() {
     prefs.putString(("n" + k).c_str(), slots[i].name);
   }
   prefs.putUChar("act", (uint8_t)(activeSlot + 1));
+  prefs.putUChar("lim", (uint8_t)slotLimit);
   prefs.end();
   sdSettingsDirty = true;
 }
@@ -275,6 +279,7 @@ static void loadSlots() {
     slots[i].name = prefs.getString(("n" + k).c_str(), "");
   }
   activeSlot = (int)prefs.getUChar("act", 0) - 1;
+  slotLimit = constrain((int)prefs.getUChar("lim", MAX_SLOTS), 1, MAX_SLOTS);
   prefs.end();
   if (activeSlot < 0 || activeSlot >= MAX_SLOTS || !slots[activeSlot].valid()) {
     activeSlot = -1;
@@ -295,7 +300,15 @@ static int registeredCount() {
   return n;
 }
 
-// Next registered slot after `from`, in ascending order, wrapping 4 -> 1.
+// Rows on the REGISTERED page: the limit, or more if a higher number is still in use.
+static int regRows() {
+  int n = slotLimit;
+  for (int i = n; i < MAX_SLOTS; i++)
+    if (slots[i].valid()) n = i + 1;
+  return n;
+}
+
+// Next registered slot after `from`, in ascending order, wrapping to No.1.
 static int nextSlot(int from) {
   for (int k = 1; k <= MAX_SLOTS; k++) {
     int i = (from + k + MAX_SLOTS) % MAX_SLOTS;
@@ -304,10 +317,11 @@ static int nextSlot(int from) {
   return -1;
 }
 
-// Register into the lowest free number. Returns the slot, -1 if all 4 are used.
+// Register into the lowest free number. Returns the slot, -1 when the limit is reached.
 static int registerDevice(const Device &d) {
   int existing = slotOf(d.addr);
   if (existing >= 0) return existing;
+  if (registeredCount() >= slotLimit) return -1;
   for (int i = 0; i < MAX_SLOTS; i++)
     if (!slots[i].valid()) {
       slots[i] = d;
@@ -1936,15 +1950,39 @@ static void drawListFlash() {  // feedback ("ADDED AS No.2" etc.) over the title
   canvas.drawString(flash, 14, 19);
 }
 
-// Registered No.1-4: tap = show on the main screen, SET = standby watts, DEL = delete
+static int regMaxScroll() {
+  int h = (regRows() + 1) * REG_ROW - (LIST_BOT - REG_TOP);  // +1: the MAX row
+  return h > 0 ? h : 0;
+}
+static const int MAXROW_MINUS_X = 150, MAXROW_PLUS_X = 252, MAXROW_BTN_W = 56;
+
+// Registered stations (drag to scroll): tap = show on the main screen,
+// CAP = rated capacity, W = standby watts, DEL = delete. Last row: MAX (- / +).
 static void renderRegistered() {
   drawListHeader("REGISTERED", nullptr);
   drawHeaderButton(R_WIFI, "WIFI", wifiOn && wifiConnected() ? C_GREEN : C_OFF, wifiOn && wifiConnected() ? C_BG : C_TEXT);
-  drawHeaderButton(R_ADD, "+ ADD", registeredCount() < MAX_SLOTS ? C_BLUE : C_OFF, C_TEXT);
+  drawHeaderButton(R_ADD, "+ ADD", registeredCount() < slotLimit ? C_BLUE : C_OFF, C_TEXT);
   drawHeaderButton(R_DONE, "DONE", registeredCount() ? C_GREEN : C_OFF, registeredCount() ? C_BG : C_SUB);
   drawListFlash();
-  for (int i = 0; i < MAX_SLOTS; i++) {
-    int y = REG_TOP + i * REG_ROW, h = REG_ROW - 5, cy = y + h / 2;
+  listScroll = constrain(listScroll, 0, regMaxScroll());
+  canvas.setClipRect(0, REG_TOP, 320, LIST_BOT - REG_TOP);
+  int rows = regRows();
+  {  // MAX row: how many may be registered (and connected) at once
+    int y = REG_TOP + rows * REG_ROW - listScroll, h = REG_ROW - 5, cy = y + h / 2;
+    canvas.fillRoundRect(REG_X, y, REG_W, h, 8, C_CARD);
+    canvas.setFont(&fHdr.font);
+    canvas.setTextColor(C_TEXT);
+    canvas.setTextDatum(textdatum_t::middle_left);
+    canvas.drawString("MAX " + String(slotLimit), REG_X + 10, cy + 1);
+    canvas.fillRoundRect(MAXROW_MINUS_X, y + 6, MAXROW_BTN_W, h - 12, 6, slotLimit > max(1, registeredCount()) ? C_OFF : C_LINE);
+    canvas.fillRoundRect(MAXROW_PLUS_X, y + 6, MAXROW_BTN_W, h - 12, 6, slotLimit < MAX_SLOTS ? C_OFF : C_LINE);
+    canvas.setTextDatum(textdatum_t::middle_center);
+    canvas.drawString("-", MAXROW_MINUS_X + MAXROW_BTN_W / 2, cy + 1);
+    canvas.drawString("+", MAXROW_PLUS_X + MAXROW_BTN_W / 2, cy + 1);
+  }
+  for (int i = 0; i < rows; i++) {
+    int y = REG_TOP + i * REG_ROW - listScroll, h = REG_ROW - 5, cy = y + h / 2;
+    if (y + REG_ROW < REG_TOP || y > LIST_BOT) continue;
     bool used = slots[i].valid(), act = i == activeSlot;
     canvas.fillRoundRect(REG_X, y, REG_W, h, 8, act ? C_BLUE : C_CARD);
     drawBadge(REG_X + 8, cy, i + 1, used ? (act ? C_TEXT : C_BLUE) : C_LINE, used ? (act ? C_BLUE : C_TEXT) : C_SUB);
@@ -1980,6 +2018,14 @@ static void renderRegistered() {
     canvas.drawString("CAP", CAP_X + CAP_W / 2, cy + 1);
     canvas.drawString("W", SET_X + SET_W / 2, cy + 1);
     canvas.drawString(armed ? "OK?" : "DEL", DEL_X + DEL_W / 2, cy + 1);
+  }
+  canvas.clearClipRect();
+  int maxS = regMaxScroll();
+  if (maxS > 0) {  // scroll indicator
+    int track = LIST_BOT - REG_TOP - 4;
+    int thumb = max(16, track * (LIST_BOT - REG_TOP) / ((rows + 1) * REG_ROW));
+    int ty = REG_TOP + 2 + (track - thumb) * listScroll / maxS;
+    canvas.fillRoundRect(REG_X + REG_W + 2, ty, 4, thumb, 2, C_SUB);
   }
 }
 
@@ -2260,7 +2306,7 @@ static void capacityPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-10h"
+#define FW_VER "2026-12-19a"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -2498,7 +2544,7 @@ static void toggle(bool ac) {
 //   /api/dc?on=0&confirm=1    DC off (refused without confirm=1)
 //   /api/say                  one sentence about the station (for Siri)
 //   /api/status               JSON
-//   any of them: &st=1..4 = registration number (default: the one on screen)
+//   any of them: &st=1..10 = registration number (default: the one on screen)
 static WebServer web(80);
 static bool webStarted = false, mdnsStarted = false;
 static uint32_t wifiApplyAt = 0;  // apply new settings a moment after answering the form
@@ -2886,7 +2932,7 @@ static void listTap(int x, int y) {
       if (r < 0) sndError();
       else sndTap();
       if (already >= 0) snprintf(msg, sizeof(msg), "ALREADY No.%d", already + 1);
-      else if (r < 0) snprintf(msg, sizeof(msg), "ALL 4 USED: DELETE ONE");
+      else if (r < 0) snprintf(msg, sizeof(msg), "FULL (MAX %d)", slotLimit);
       else snprintf(msg, sizeof(msg), "ADDED AS No.%d", r + 1);
       if (r >= 0 && already < 0) Serial.printf("[ui] registered %s as No.%d\n", found[i].addr.c_str(), r + 1);
       flash = msg;
@@ -2917,8 +2963,10 @@ static void listTap(int x, int y) {
     return;
   }
   if (R_ADD.hit(x, y)) {
-    if (registeredCount() >= MAX_SLOTS) {
-      flash = "ALL 4 USED: DELETE ONE";
+    if (registeredCount() >= slotLimit) {
+      static char m[24];
+      snprintf(m, sizeof(m), "FULL (MAX %d)", slotLimit);
+      flash = m;
       flashUntil = millis() + 3000;
       sndError();
       requestRender();
@@ -2928,8 +2976,30 @@ static void listTap(int x, int y) {
     showPage(PAGE_NEAR);
     return;
   }
-  if (x >= REG_X && x < REG_X + REG_W && y >= REG_TOP && y < REG_TOP + MAX_SLOTS * REG_ROW) {
-    int i = (y - REG_TOP) / REG_ROW;
+  if (x >= REG_X && x < REG_X + REG_W && y >= REG_TOP) {
+    int i = (y - REG_TOP + listScroll) / REG_ROW;
+    if (i == regRows()) {  // MAX row
+      int lim = slotLimit;
+      if (x >= MAXROW_PLUS_X - 4) lim++;
+      else if (x >= MAXROW_MINUS_X - 4 && x < MAXROW_MINUS_X + MAXROW_BTN_W + 4) lim--;
+      else return;
+      lim = constrain(lim, max(1, registeredCount()), MAX_SLOTS);
+      if (lim == slotLimit) {
+        sndError();
+        if (lim < MAX_SLOTS && x < MAXROW_PLUS_X - 4) {
+          flash = "DELETE ONE FIRST";
+          flashUntil = millis() + 3000;
+        }
+      } else {
+        sndTap();
+        slotLimit = lim;
+        saveSlots();
+        Serial.printf("[ui] limit %d\n", slotLimit);
+      }
+      requestRender();
+      return;
+    }
+    if (i < 0 || i >= regRows()) return;
     if (!slots[i].valid()) {  // empty row: go and pick a station
       sndTap();
       showPage(PAGE_NEAR);
@@ -3120,11 +3190,12 @@ static void handleInput() {
     static int scrollAtPress = 0;
     static bool pressInList = false;
     if (tapped) {
-      pressInList = listPage == PAGE_NEAR && ty >= LIST_TOP;
+      pressInList = (listPage == PAGE_NEAR && ty >= LIST_TOP) || (listPage == PAGE_REG && ty >= REG_TOP);
       scrollAtPress = listScroll;
     }
     if (pressInList && touch.dragging()) {
-      int sc = constrain(scrollAtPress - (touch.y() - touch.startY()), 0, listMaxScroll());
+      int sc = constrain(scrollAtPress - (touch.y() - touch.startY()), 0,
+                         listPage == PAGE_REG ? regMaxScroll() : listMaxScroll());
       if (sc != listScroll) {
         listScroll = sc;
         requestRender();
@@ -4429,6 +4500,9 @@ static String voiceNormalize(String t) {
       // "2号機" = station 2
       {"一号機", "1号機"}, {"二号機", "2号機"}, {"三号機", "3号機"}, {"四号機", "4号機"}, {"いちごうき", "1号機"},
       {"にごうき", "2号機"}, {"さんごうき", "3号機"}, {"よんごうき", "4号機"}, {"号器", "号機"},
+      {"五号機", "5号機"}, {"六号機", "6号機"}, {"七号機", "7号機"}, {"八号機", "8号機"}, {"九号機", "9号機"},
+      {"十号機", "10号機"}, {"じゅうごうき", "10号機"}, {"ごごうき", "5号機"}, {"ろくごうき", "6号機"},
+      {"ななごうき", "7号機"}, {"はちごうき", "8号機"}, {"きゅうごうき", "9号機"},
       {"転倒", "点灯"}, {"店頭", "点灯"}};  // "てんとう" homophones of 点灯
   for (auto &r : rep) t.replace(r[0], r[1]);
   for (size_t i = 0; i < t.length(); i++)  // ASCII to upper case only (leave UTF-8 bytes alone)
@@ -4497,7 +4571,7 @@ static String voiceCommand(String text, bool confirmed) {
   String t = voiceNormalize(text);
   Serial.printf("[voice] '%s'\n", t.c_str());
   if (!t.length()) return "言葉が届いていません。ショートカットの URL の最後に「音声入力されたテキスト」が付いているか確認してください";
-  const char *help = "「1号機」から「4号機」、「次の号機」、「残量」、「AC オン」「AC オフ」「DC オン」「DC オフ」、照明の「明るさ0〜10」のどれかを話してください";
+  const char *help = "「1号機」から「10号機」、「次の号機」、「残量」、「AC オン」「AC オフ」「DC オン」「DC オフ」、照明の「明るさ0〜10」のどれかを話してください";
 
   // 外部照明（MOSFET）: 「明るさN」(N=0..10)。0=消灯、10=全灯。点灯/消灯も可。
   // Siri はこの照明用に確保。認識が安定する「明るさ」のみを合言葉にする。
@@ -4526,7 +4600,7 @@ static String voiceCommand(String text, bool confirmed) {
     requestRender();
     return stationName(to) + " を表示しました";
   }
-  for (int i = 0; i < MAX_SLOTS; i++) {  // 1号機 - 4号機
+  for (int i = MAX_SLOTS - 1; i >= 0; i--) {  // 10号機 first: "10号" must not read as 1号
     String n = String(i + 1);
     if (t.indexOf(n + "号") < 0) continue;
     Lock l;
@@ -4554,7 +4628,7 @@ static void handleShortcuts() {
        "<li>「テキストを音声入力」（言語：日本語）</li>"
        "<li>「URLの内容を取得」 <code>http://bluetti.local/api/voice?text=</code>＋「音声入力されたテキスト」</li>"
        "<li>「テキストを読み上げる」（URLの内容）</li></ol>"
-       "<p>「Hey Siri、電源」→ 続けて「1号機」〜「4号機」「次の号機」「残量」「AC オン」「AC オフ」「DC オン」「DC オフ」、外部照明の「明るさ0」〜「明るさ10」（0で消灯）のどれかで答えます。AC / DC は画面に表示中の号機を操作します。"
+       "<p>「Hey Siri、電源」→ 続けて「1号機」〜「10号機」「次の号機」「残量」「AC オン」「AC オフ」「DC オン」「DC オフ」、外部照明の「明るさ0」〜「明るさ10」（0で消灯）のどれかで答えます。AC / DC は画面に表示中の号機を操作します。"
        "音声での DC オフは確認なしで実行します。</p>"
        "<h3>共有リンクの作り方</h3><p>ショートカットを長押し →「共有」→「iCloud リンクをコピー」。コピーしたリンクを「設定」ページに貼り付けます。</p>";
   sendPage(h);
