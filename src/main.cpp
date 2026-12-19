@@ -349,6 +349,7 @@ static void saveSlots() {
   }
   prefs.putUChar("act", (uint8_t)(activeSlot + 1));
   prefs.putUChar("lim", (uint8_t)slotLimit);
+  prefs.putUChar("cg1t", (uint8_t)cg1Type);
   prefs.end();
   sdSettingsDirty = true;
 }
@@ -2709,7 +2710,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-19g"
+#define FW_VER "2026-12-19h"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -3822,11 +3823,12 @@ static String settingsText() {
       s += p + "addr=" + slots[i].addr + "\n";
       s += p + "type=" + String((int)slots[i].type) + "\n";
       s += p + "name=" + slots[i].name + "\n";
-      s += p + "cap=" + String(capWh[i]) + "\n";
       s += p + "sbac=" + String((int)sbAC[i]) + "\n";
       s += p + "sbdc=" + String((int)sbDC[i]) + "\n";
     }
     s += "active=" + String(activeSlot + 1) + "\n";
+    s += "maxunits=" + String(slotLimit) + "\n";       // MAX on the REGISTERED page (1-9)
+    s += "charger1.type=" + String(cg1Type) + "\n";   // Charger 1 A/B choices (bits, /charger page)
   }
   s += "emode=" + String((int)energyMode) + "\n";
   s += "bright=" + String((int)brightMode) + "\n";
@@ -3904,6 +3906,9 @@ static bool sdRestore() {
     }
     activeSlot = kvGet(kv, "active", "0").toInt() - 1;
     if (activeSlot < 0 || activeSlot >= MAX_SLOTS || !slots[activeSlot].valid()) activeSlot = nextSlot(-1);
+    // older backups have no maxunits: the full 9; never below what is registered
+    slotLimit = constrain((int)kvGet(kv, "maxunits", String(MAX_SLOTS)).toInt(), max(1, registeredCount()), MAX_SLOTS);
+    cg1Type = kvGet(kv, "charger1.type", "0").toInt() & 7;
     saveSlots();
     for (int i = 0; i < MAX_SLOTS; i++) saveStandby(i);
   }
@@ -4209,6 +4214,7 @@ static void handleCharger() {
       prefs.begin("bluetti", false);
       prefs.putUChar("cg1t", (uint8_t)cg1Type);
       prefs.end();
+      sdSettingsDirty = true;  // SD backup follows
     }
   }
   String h = PAGE_HEAD;
