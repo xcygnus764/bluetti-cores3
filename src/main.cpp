@@ -117,10 +117,12 @@ struct Device {
 static std::vector<Device> found;  // everything seen while scanning (no limit)
 static Preferences prefs;
 
-// ---- registered stations: slots No.1-No.10 (index 0-9), kept in flash ----
+// ---- registered stations: slots No.1-No.9 (index 0-8), kept in flash ----
 // MAX_SLOTS is what the firmware can hold; slotLimit (set on the REGISTERED
 // page, saved) is how many the user lets it register and connect at once.
-static const int MAX_SLOTS = 10;
+// 9 = the ESP32-S3 controller's 10 activities minus the scan; measured on a
+// CoreS3: 9 units held, the 10th refused with HCI 0x07 (memory capacity exceeded).
+static const int MAX_SLOTS = 9;
 static int slotLimit = MAX_SLOTS;
 static Device slots[MAX_SLOTS];
 static int activeSlot = -1;  // index of the station shown on the main screen, -1 = none
@@ -2544,7 +2546,7 @@ static void toggle(bool ac) {
 //   /api/dc?on=0&confirm=1    DC off (refused without confirm=1)
 //   /api/say                  one sentence about the station (for Siri)
 //   /api/status               JSON
-//   any of them: &st=1..10 = registration number (default: the one on screen)
+//   any of them: &st=1..9 = registration number (default: the one on screen)
 static WebServer web(80);
 static bool webStarted = false, mdnsStarted = false;
 static uint32_t wifiApplyAt = 0;  // apply new settings a moment after answering the form
@@ -4571,7 +4573,7 @@ static String voiceCommand(String text, bool confirmed) {
   String t = voiceNormalize(text);
   Serial.printf("[voice] '%s'\n", t.c_str());
   if (!t.length()) return "言葉が届いていません。ショートカットの URL の最後に「音声入力されたテキスト」が付いているか確認してください";
-  const char *help = "「1号機」から「10号機」、「次の号機」、「残量」、「AC オン」「AC オフ」「DC オン」「DC オフ」、照明の「明るさ0〜10」のどれかを話してください";
+  const char *help = "「1号機」から「9号機」、「次の号機」、「残量」、「AC オン」「AC オフ」「DC オン」「DC オフ」、照明の「明るさ0〜10」のどれかを話してください";
 
   // 外部照明（MOSFET）: 「明るさN」(N=0..10)。0=消灯、10=全灯。点灯/消灯も可。
   // Siri はこの照明用に確保。認識が安定する「明るさ」のみを合言葉にする。
@@ -4600,7 +4602,7 @@ static String voiceCommand(String text, bool confirmed) {
     requestRender();
     return stationName(to) + " を表示しました";
   }
-  for (int i = MAX_SLOTS - 1; i >= 0; i--) {  // 10号機 first: "10号" must not read as 1号
+  for (int i = MAX_SLOTS - 1; i >= 0; i--) {  // 1号機 - 9号機
     String n = String(i + 1);
     if (t.indexOf(n + "号") < 0) continue;
     Lock l;
@@ -4628,7 +4630,7 @@ static void handleShortcuts() {
        "<li>「テキストを音声入力」（言語：日本語）</li>"
        "<li>「URLの内容を取得」 <code>http://bluetti.local/api/voice?text=</code>＋「音声入力されたテキスト」</li>"
        "<li>「テキストを読み上げる」（URLの内容）</li></ol>"
-       "<p>「Hey Siri、電源」→ 続けて「1号機」〜「10号機」「次の号機」「残量」「AC オン」「AC オフ」「DC オン」「DC オフ」、外部照明の「明るさ0」〜「明るさ10」（0で消灯）のどれかで答えます。AC / DC は画面に表示中の号機を操作します。"
+       "<p>「Hey Siri、電源」→ 続けて「1号機」〜「9号機」「次の号機」「残量」「AC オン」「AC オフ」「DC オン」「DC オフ」、外部照明の「明るさ0」〜「明るさ10」（0で消灯）のどれかで答えます。AC / DC は画面に表示中の号機を操作します。"
        "音声での DC オフは確認なしで実行します。</p>"
        "<h3>共有リンクの作り方</h3><p>ショートカットを長押し →「共有」→「iCloud リンクをコピー」。コピーしたリンクを「設定」ページに貼り付けます。</p>";
   sendPage(h);
