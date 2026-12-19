@@ -149,12 +149,62 @@ static const uint32_t CAP_MAX = 99999;  // 5 digits, Wh
 static uint32_t capWh[MAX_SLOTS] = {};  // rated capacity, 0 = not set
 
 static String modelOf(const String &name);
-static uint32_t capDefaultFor(const String &name) {  // known models
+
+// Model names: "AORA100mini2639...", "EB3A234400156384", "Elite 200 V2" -> upper
+// case, no spaces. A table entry matches the whole key, or the key followed
+// only by digits (the serial number, whatever its length), so "AORA10" never
+// catches "AORA100..." and "AC60" never catches "AC60P...". Longest entry wins.
+static String modelKey(const String &name) {
+  String k;
+  for (size_t i = 0; i < name.length(); i++) {
+    char c = name[i];
+    if (c == ' ' || c == '_' || c == '-') continue;
+    k += (char)toupper((unsigned char)c);
+  }
+  return k;
+}
+static bool keyIs(const String &key, const char *model) {
+  size_t n = strlen(model);
+  if (!key.startsWith(model)) return false;
+  for (size_t i = n; i < key.length(); i++)
+    if (!isdigit((unsigned char)key[i])) return false;
+  return true;
+}
+
+// Rated capacities (Wh), same table as the Tab5 version.
+static const struct { const char *key; uint16_t wh; } CAP_TABLE[] = {
+    // AORA / Elite / Apex (new layout)
+    {"AORA300", 3014}, {"ELITE300", 3014}, {"EL300", 3014}, {"ELITE200V2", 2074}, {"EL200V2", 2074},
+    {"AORA200V2", 2074}, {"AP300", 2765}, {"APEX300", 2765}, {"AORA100", 1152}, {"AORA100V2", 1024},
+    {"AORA100MINI", 1005}, {"AORA80", 768}, {"AORA30MINI", 288}, {"AORA30V2", 288}, {"AORA30", 288},
+    {"AORA10", 128}, {"PINA", 900}, {"HANDSFREE1", 269}, {"HANDSFREE2", 512},
+    // AC / EB
+    {"AC60", 403}, {"AC60P", 504}, {"AC70", 768}, {"AC2A", 205}, {"AC50B", 448}, {"EB3A", 269},
+    {"AC180", 1152}, {"AC240", 1536}, {"AC200L", 2048}, {"AC200MAX", 2048}, {"AC500", 5120},
+};
+static uint32_t capDefaultFor(const String &name) {  // known models, 0 = unknown
   if (!name.length()) return 0;
-  String m = modelOf(name);
-  if (m == "AORA300" || m == "ELITE 300") return 3014;  // 3014.4 Wh
-  if (m == "AORA10") return 128;
-  return 0;
+  String k = modelKey(name);
+  size_t best = 0;
+  uint32_t wh = 0;
+  for (const auto &e : CAP_TABLE)
+    if (strlen(e.key) > best && keyIs(k, e.key)) {
+      best = strlen(e.key);
+      wh = e.wh;
+    }
+  return wh;
+}
+
+// Models with the old register layout (bluetti-bt-lib's BaseDeviceV1, and the
+// AC240 seen on the Tab5): model R10, powers R36-39, SOC R43, AC/DC R3007/3008.
+// Plain or encrypted link either way.
+static bool isV1Layout(const String &name) {
+  static const char *const V1[] = {"AC200L", "AC200M", "AC200MAX", "AC200PL", "AC300",
+                                   "AC500",  "EB3A",   "EP500",    "EP500P",  "AC240"};
+  String k = modelKey(name);
+  for (const char *m : V1)
+    if (keyIs(k, m)) return true;
+  return false;
 }
 
 // Which models have a built-in light (register 2007). The BLUETTI app decides
@@ -466,6 +516,10 @@ struct Link {
   uint32_t packReadAt = 0;  // last read of the pack block (6000-)
   bool energyFromCell = false;  // energy meter fed by battery-side watts
   int failedPolls = 0;
+  bool v1 = false;  // old register layout (isV1Layout)
+  // why it is not connected, for the REGISTERED page: counts since boot
+  uint16_t nConn = 0, nRead = 0, nHs = 0, nLost = 0, nFail = 0;
+  int lastLost = 0, lastFail = 0;  // NimBLE codes (520 = link lost, 531 = the unit ended it)
   Status status;
   const char *conn = "SEARCHING";
   volatile bool busyAC = false, busyDC = false, busyLed = false;  // a switch write is in flight
@@ -763,7 +817,91 @@ static void watchTick(Link &L) {
   if (!changes) Serial.printf("[watch] No.%d: no change\n", li + 1);
 }
 
+static void pollFailed(Link &L, bool any);
+
+// Old register layout (AC200L, AC300, EB3A, AC240 ...), as on the Tab5:
+// R10-21 model (plain ASCII), R36 DC in, R37 AC in, R38 AC out, R39 DC out,
+// R43 SOC; R3007 AC on, R3008 DC on. No pack V/A here, so the energy meter
+// counts port watts plus the standby setting.
+static void pollV1(Link &L) {
+  Bytes a, e;
+  bool okA = readRegisters(L, 10, 34, a);
+  bool okE = okA && uxQueueMessagesWaiting(cmdQueue) == 0 && readRegisters(L, 3007, 2, e);
+  if (okA) {
+    Lock l;
+    Status &st = L.status;
+    String m;
+    for (int i = 0; i < 24 && i < (int)a.size(); i++) {
+      char ch = (char)a[i];
+      if (!ch) break;
+      if (ch >= 0x20 && ch < 0x7f) m += ch;
+    }
+    m.trim();
+    if (m.length()) st.model = m;
+    int li = (int)(&L - links);
+    if (capWh[li] == 0 && st.model.length()) {
+      uint32_t c = capDefaultFor(st.model);
+      if (c) {
+        capWh[li] = c;
+        saveStandby(li);
+      }
+    }
+    int soc = u16(a, 10, 43);
+    if (soc >= 0 && soc <= 100) st.soc = soc;
+    st.dcIn = u16(a, 10, 36);
+    st.acIn = u16(a, 10, 37);
+    st.acOut = u16(a, 10, 38);
+    st.dcOut = u16(a, 10, 39);
+    int in = st.acIn + st.dcIn, out = st.acOut + st.dcOut;
+    st.chgState = in > out ? 1 : out > 0 ? 2 : 0;
+    st.packV100 = st.packI = -1;
+    st.minFull = st.minEmpty = -1;
+    st.hasLed = false;
+    st.ledMode = -1;
+    if (okE) {
+      if (!L.busyAC) st.acOn = u16(e, 3007, 3007) ? 1 : 0;
+      if (!L.busyDC) st.dcOn = u16(e, 3007, 3008) ? 1 : 0;
+    }
+    Energy &E = L.energy;
+    if (st.soc >= 100 && E.lastSoc >= 0 && E.lastSoc < 100) {  // just reached full: start over
+      E.inWh = E.outWh = 0;
+      E.saveNow = true;
+      if (capWh[li] > 0) {
+        E.remWh = capWh[li];
+        E.remValid = true;
+        E.remEst = false;
+      }
+    }
+    if (!E.remValid && capWh[li] > 0 && st.soc >= 0) {
+      E.remWh = capWh[li] * constrain(st.soc, 0, 100) / 100.0f;
+      E.remValid = true;
+      E.remEst = st.soc < 100;
+      E.saveNow = true;
+    }
+    if (E.remValid && E.remCheck) {
+      E.remEst = true;
+      E.saveNow = true;
+      E.remCheck = false;
+    }
+    if (E.lastSoc != st.soc) {
+      E.lastSoc = st.soc;
+      E.dirty = true;
+    }
+    int sb = (st.acOn == 1 ? sbAC[li] : 0) + (st.dcOn == 1 ? sbDC[li] : 0);
+    E.sample(st.acIn + st.dcIn, st.acOut + st.dcOut + sb, millis());
+    if (E.remValid) E.remWh = constrain(E.remWh, 0.0f, (float)capWh[li]);
+    st.valid = true;
+    requestRender();
+  }
+  pollFailed(L, okA);
+  if (L.st == Link::Live) setConn(L, okA && okE ? "CONNECTED" : okA ? "READ ERROR" : L.conn);
+}
+
 static void poll(Link &L) {
+  if (L.v1) {
+    pollV1(L);
+    return;
+  }
   // A button press must not wait for a whole poll (three encrypted reads):
   // stop between reads as soon as a command is queued.
   auto cmdWaiting = [] { return uxQueueMessagesWaiting(cmdQueue) > 0; };
@@ -905,6 +1043,11 @@ static void poll(Link &L) {
     return;
   }
   bool any = okA || okB || okC;
+  pollFailed(L, any);
+  if (L.st == Link::Live) setConn(L, (okA && okB && okC) ? "CONNECTED" : "READ ERROR");
+}
+
+static void pollFailed(Link &L, bool any) {
   L.failedPolls = any ? 0 : L.failedPolls + 1;
   // a fresh session gets two polls before it is given up on
   bool deadSession = !any && !L.sessionHasData && L.failedPolls >= 2;
@@ -912,11 +1055,10 @@ static void poll(Link &L) {
   if (deadSession || L.failedPolls >= MAX_FAILED_POLLS) {
     Serial.printf("[ble %s] reads keep failing, reconnecting\n", L.dev.addr.c_str());
     L.failedPolls = 0;
+    L.nRead++;
     setConn(L, "RECONNECTING");
     dropLink(L);
-    return;
   }
-  setConn(L, (okA && okB && okC) ? "CONNECTED" : "READ ERROR");
 }
 
 // ---- scanning ----
@@ -1016,9 +1158,13 @@ static bool doConnect(Link &L) {
     L.client->setConnectTimeout(5);
   }
   if (!L.client->connect(NimBLEAddress(L.dev.addr.c_str(), L.dev.type))) {
-    Serial.println("[ble] connect failed");
+    L.nFail++;
+    L.lastFail = L.client->getLastError();
+    Serial.printf("[ble] connect failed (%d)\n", L.lastFail);
     return false;
   }
+  L.nConn++;
+  L.v1 = isV1Layout(L.dev.name);
   NimBLERemoteService *svc = L.client->getService(SVC_UUID);
   if (!svc) {
     Serial.println("[ble] service FF00 not found");
@@ -1092,6 +1238,7 @@ static void doToggle(Link &L, uint16_t reg, int target, int was) {
   }
   bool isAC = reg == REG_AC;
   Serial.printf("[ctrl No.%d] %s -> %s\n", (int)(&L - links) + 1, isAC ? "AC" : "DC", target ? "ON" : "OFF");
+  if (L.v1) reg = isAC ? 3007 : 3008;  // old layout
   bool ok = L.st == Link::Live && writeRegister(L, reg, target);
   {
     Lock l;
@@ -1295,6 +1442,8 @@ static void bleStep() {
         Bytes ignored;
         pumpRx(L, ignored);
         if (!L.client->isConnected()) {
+          L.nLost++;
+          L.lastLost = L.client->getLastError();
           setSt(L, Link::Off);
           setConn(L, "SEARCHING");
         } else if (!L.challengeSeen && millis() - L.stSince > CHALLENGE_WAIT_MS) {
@@ -1304,13 +1453,16 @@ static void bleStep() {
           L.nextPoll = millis();
         } else if (millis() - L.stSince > HANDSHAKE_TIMEOUT_MS) {
           Serial.println("[ble] handshake timeout");
+          L.nHs++;
           dropLink(L);
         }
         break;
       }
       case Link::Live:
         if (!L.client->isConnected()) {
-          Serial.printf("[ble %s] disconnected\n", L.dev.addr.c_str());
+          L.nLost++;
+          L.lastLost = L.client->getLastError();
+          Serial.printf("[ble %s] disconnected (%d)\n", L.dev.addr.c_str(), L.lastLost);
           {
             Lock l;
             L.busyAC = L.busyDC = false;
@@ -1966,6 +2118,7 @@ static int regMaxScroll() {
   return h > 0 ? h : 0;
 }
 static const int MAXROW_MINUS_X = 150, MAXROW_PLUS_X = 252, MAXROW_BTN_W = 56;
+static bool regDiag = false;  // tap "MAX n" to swap the rows' buttons for connection counts
 
 // Registered stations (drag to scroll): tap = show on the main screen,
 // CAP = rated capacity, W = standby watts, DEL = delete. Last row: MAX (- / +).
@@ -1988,8 +2141,11 @@ static void renderRegistered() {
     canvas.setTextColor(C_TEXT);
     canvas.setTextDatum(textdatum_t::middle_left);
     canvas.drawString("MAX " + String(slotLimit), REG_X + 10, y + 14);
-    char inf[32];  // connected now, and the free memory (a full house needs some)
-    snprintf(inf, sizeof(inf), "%d ON  %uk free", live, (unsigned)(ESP.getFreeHeap() / 1024));
+    char inf[48];  // connected now, and the free memory (a full house needs some)
+    static int mostLive = 0;
+    if (live > mostLive) mostLive = live;
+    snprintf(inf, sizeof(inf), "%d ON (most %d)  %uk/%uk", live, mostLive, (unsigned)(ESP.getFreeHeap() / 1024),
+             (unsigned)(ESP.getMinFreeHeap() / 1024));
     canvas.setFont(&fLbl.font);
     canvas.setTextColor(C_SUB);
     canvas.drawString(inf, REG_X + 10, y + 33);
@@ -2027,8 +2183,20 @@ static void renderRegistered() {
     canvas.fillCircle(REG_X + 44, y + 33, 4, dot);
     String sub = (capWh[i] ? String(capWh[i]) + "Wh" : String("CAP --")) + "  " + String((int)sbAC[i]) + "/" +
                  String((int)sbDC[i]) + "W";
-    if (links[i].st != Link::Live || strcmp(links[i].conn, "CONNECTED") != 0) sub = String(links[i].conn);  // why not connected
+    {  // why it keeps dropping: c connects, r reads failed, h key timeouts, l lost (code), f connect fails (code)
+      const Link &K = links[i];
+      char dg[64];
+      snprintf(dg, sizeof(dg), "c%u r%u h%u l%u:%d f%u:%d", K.nConn, K.nRead, K.nHs, K.nLost, K.lastLost, K.nFail,
+               K.lastFail);
+      if (regDiag) sub = dg;
+      else if (K.st != Link::Live || strcmp(K.conn, "CONNECTED") != 0) sub = String(K.conn);
+    }
     canvas.drawString(sub, REG_X + 52, y + 33);
+    if (regDiag) {  // state where the buttons were
+      canvas.setTextDatum(textdatum_t::middle_right);
+      canvas.drawString(links[i].st == Link::Live ? "ON" : links[i].conn, REG_X + REG_W - 8, y + 14);
+      continue;
+    }
     // buttons
     bool armed = delConfirm == i && millis() < delConfirmUntil;
     canvas.fillRoundRect(CAP_X, y + 6, CAP_W, h - 12, 6, capWh[i] ? C_OFF : C_AMBER);
@@ -2327,7 +2495,7 @@ static void capacityPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-19a"
+#define FW_VER "2026-12-19b"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -3003,7 +3171,12 @@ static void listTap(int x, int y) {
       int lim = slotLimit;
       if (x >= MAXROW_PLUS_X - 4) lim++;
       else if (x >= MAXROW_MINUS_X - 4 && x < MAXROW_MINUS_X + MAXROW_BTN_W + 4) lim--;
-      else return;
+      else {  // the "MAX n" label: connection counts on / off
+        sndTap();
+        regDiag = !regDiag;
+        requestRender();
+        return;
+      }
       lim = constrain(lim, max(1, registeredCount()), MAX_SLOTS);
       if (lim == slotLimit) {
         sndError();
@@ -3021,6 +3194,7 @@ static void listTap(int x, int y) {
       return;
     }
     if (i < 0 || i >= regRows()) return;
+    if (regDiag) return;  // counts on screen: rows have no buttons
     if (!slots[i].valid()) {  // empty row: go and pick a station
       sndTap();
       showPage(PAGE_NEAR);
