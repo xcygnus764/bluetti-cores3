@@ -845,6 +845,19 @@ static void watchTick(Link &L) {
 
 static void pollFailed(Link &L, bool any);
 
+// Rated capacity is always automatic (no manual setting): from the model the
+// station reports, else from its advertised name. Unknown model = 0 (no
+// remaining-energy meter). Called with the lock held.
+static void autoCap(int li, const String &reported) {
+  uint32_t c = reported.length() ? capDefaultFor(reported) : 0;
+  if (!c) c = capDefaultFor(slots[li].name);
+  if (c == capWh[li]) return;
+  Serial.printf("[cap No.%d] %lu Wh (%s)\n", li + 1, (unsigned long)c, reported.length() ? reported.c_str() : slots[li].name.c_str());
+  capWh[li] = c;
+  links[li].energy.remValid = false;  // the remaining meter starts again from the %
+  links[li].energy.saveNow = true;
+}
+
 // ---- BLUETTI Charger 1 / 2, as on the Tab5 ----
 // Charger 2 per bluetti-bt-lib charger2.py: 15531 + 4k = DC1 solar, DC2 station,
 // DC3 car / alternator, DC4 battery port, DC5 / DC6 (DC HUB?) as volt, A, A, W
@@ -991,13 +1004,7 @@ static void pollV1(Link &L) {
     m.trim();
     if (m.length()) st.model = m;
     int li = (int)(&L - links);
-    if (capWh[li] == 0 && st.model.length()) {
-      uint32_t c = capDefaultFor(st.model);
-      if (c) {
-        capWh[li] = c;
-        saveStandby(li);
-      }
-    }
+    autoCap(li, st.model);
     int soc = u16(a, 10, 43);
     if (soc >= 0 && soc <= 100) st.soc = soc;
     st.dcIn = u16(a, 10, 36);
@@ -1123,18 +1130,7 @@ static void poll(Link &L) {
     if (okA) {
       String m = swapString(a, (110 - 100) * 2, 12);
       if (m.length()) st.model = m;
-      {  // auto-detect the rated capacity from the model the station reports
-        int li = (int)(&L - links);
-        if (capWh[li] == 0 && st.model.length()) {
-          uint32_t c = capDefaultFor(st.model);
-          if (c) {
-            capWh[li] = c;
-            saveStandby(li);
-            sdSettingsDirty = true;
-            Serial.printf("[cap No.%d] auto-set %lu Wh from model %s\n", li + 1, (unsigned long)c, st.model.c_str());
-          }
-        }
-      }
+      autoCap((int)(&L - links), st.model);  // rated capacity from the model it reports
       st.soc = u16(a, 100, 102);
       st.packV100 = u16(a, 100, 100);
       st.packI = (int16_t)u16(a, 100, 101);
@@ -2506,12 +2502,10 @@ static void renderRegistered() {
     }
     // buttons
     bool armed = delConfirm == i && millis() < delConfirmUntil;
-    canvas.fillRoundRect(CAP_X, y + 6, CAP_W, h - 12, 6, capWh[i] ? C_OFF : C_AMBER);
     canvas.fillRoundRect(SET_X, y + 6, SET_W, h - 12, 6, C_OFF);
     canvas.fillRoundRect(DEL_X, y + 6, DEL_W, h - 12, 6, armed ? C_RED : C_OFF);
     canvas.setTextColor(C_TEXT);
     canvas.setTextDatum(textdatum_t::middle_center);
-    canvas.drawString("CAP", CAP_X + CAP_W / 2, cy + 1);
     canvas.drawString("W", SET_X + SET_W / 2, cy + 1);
     canvas.drawString(armed ? "OK?" : "DEL", DEL_X + DEL_W / 2, cy + 1);
   }
@@ -2714,95 +2708,8 @@ static void standbyPress(int x, int y, bool repeat) {
   }
 }
 
-// ---- rated capacity editor (CAP on a registered row): 5 digits, each with up/down ----
-static int capEdit = -1;        // slot being edited, -1 = closed
-static uint32_t capTmp = 0;     // value being edited (saved on DONE)
-static const int CAP_DIGITS = 5;
-static const int CD_W = 52, CD_GAP = 6, CD_X0 = (320 - (CAP_DIGITS * CD_W + (CAP_DIGITS - 1) * CD_GAP)) / 2;
-static const int CD_UP_Y = 40, CD_NUM_Y = 88, CD_DN_Y = 140, CD_BTN_H = 44, CD_NUM_H = 48;
-static const Rect CAP_MODEL = {6, 192, 150, 44}, CAP_DONE = {164, 192, 150, 44};
-static const uint32_t POW10[CAP_DIGITS] = {10000, 1000, 100, 10, 1};
-
-static void openCapEditor(int i) {
-  capEdit = i;
-  capTmp = capWh[i];
-}
-
-static void drawArrow(int cx, int cy, bool up, uint16_t col) {
-  if (up) canvas.fillTriangle(cx - 11, cy + 6, cx + 11, cy + 6, cx, cy - 7, col);
-  else canvas.fillTriangle(cx - 11, cy - 6, cx + 11, cy - 6, cx, cy + 7, col);
-}
-
-static void renderCapacity() {
-  int i = capEdit;
-  drawBadge(8, 18, i + 1, C_BLUE, C_TEXT);
-  canvas.setFont(&fHdr.font);
-  canvas.setTextColor(C_TEXT);
-  canvas.setTextDatum(textdatum_t::middle_left);
-  canvas.drawString(deviceLabel(slots[i]), 38, 18);
-  canvas.setFont(&fLbl.font);
-  canvas.setTextColor(C_SUB);
-  canvas.setTextDatum(textdatum_t::middle_right);
-  canvas.drawString("RATED CAPACITY  Wh", 312, 18);
-  bool lead = true;  // leading zeros are drawn dim
-  for (int d = 0; d < CAP_DIGITS; d++) {
-    int x = CD_X0 + d * (CD_W + CD_GAP), cx = x + CD_W / 2;
-    int v = (capTmp / POW10[d]) % 10;
-    lead = lead && v == 0 && d < CAP_DIGITS - 1;
-    canvas.fillRoundRect(x, CD_UP_Y, CD_W, CD_BTN_H, 8, C_OFF);
-    drawArrow(cx, CD_UP_Y + CD_BTN_H / 2, true, C_TEXT);
-    canvas.fillRoundRect(x, CD_NUM_Y, CD_W, CD_NUM_H, 8, C_CARD);
-    canvas.setFont(&fBtn.font);
-    canvas.setTextColor(lead ? C_LINE : C_TEXT);
-    canvas.setTextDatum(textdatum_t::middle_center);
-    canvas.drawString(String(v), cx, CD_NUM_Y + CD_NUM_H / 2 + 1);
-    canvas.fillRoundRect(x, CD_DN_Y, CD_W, CD_BTN_H, 8, C_OFF);
-    drawArrow(cx, CD_DN_Y + CD_BTN_H / 2, false, C_TEXT);
-  }
-  uint32_t def = capDefaultFor(slots[i].name);
-  canvas.setFont(&fHdr.font);
-  String m = def ? String("MODEL ") + def : String("CLEAR");
-  drawSbButton(CAP_MODEL, m.c_str(), C_OFF, C_TEXT);
-  drawSbButton(CAP_DONE, "DONE", C_GREEN, C_BG);
-}
-
-static void capacityPress(int x, int y, bool repeat) {
-  Lock l;
-  int i = capEdit;
-  if (i < 0) return;
-  for (int d = 0; d < CAP_DIGITS; d++) {
-    int dx = CD_X0 + d * (CD_W + CD_GAP);
-    if (x < dx - CD_GAP / 2 || x >= dx + CD_W + CD_GAP / 2) continue;
-    int dir = (y >= CD_UP_Y && y < CD_UP_Y + CD_BTN_H) ? 1 : (y >= CD_DN_Y && y < CD_DN_Y + CD_BTN_H) ? -1 : 0;
-    if (!dir) break;  // not on an arrow: may be MODEL / DONE below
-    int v = (capTmp / POW10[d]) % 10;
-    int n = (v + dir + 10) % 10;  // each digit wraps 9 -> 0 on its own
-    capTmp = capTmp - v * POW10[d] + n * POW10[d];
-    if (!repeat) sndTap();
-    requestRender();
-    return;
-  }
-  if (repeat) return;
-  if (CAP_MODEL.hit(x, y)) {
-    sndTap();
-    capTmp = capDefaultFor(slots[i].name);
-    requestRender();
-  } else if (CAP_DONE.hit(x, y)) {
-    sndTap();
-    if (capTmp != capWh[i]) {
-      capWh[i] = capTmp;
-      saveStandby(i);
-      links[i].energy.remValid = false;  // start the remaining meter again from the station's %
-      links[i].energy.saveNow = true;
-      Serial.printf("[ui] No.%d rated capacity %lu Wh\n", i + 1, (unsigned long)capTmp);
-    }
-    capEdit = -1;
-    requestRender();
-  }
-}
-
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-19f"
+#define FW_VER "2026-12-19g"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -2827,7 +2734,6 @@ static void render() {
   Lock l;
   canvas.fillScreen(C_BG);
   if (splashUntil && (int32_t)(splashUntil - millis()) > 0) renderSplash();
-  else if (listOpen && capEdit >= 0) renderCapacity();
   else if (listOpen && sbEdit >= 0) renderStandby();
   else if (listOpen) renderList();
   else renderStatus();
@@ -3357,7 +3263,6 @@ static void openList() {
   Serial.println("[ui] station list");
   listScroll = 0;
   sbEdit = -1;
-  capEdit = -1;
   delConfirm = -1;
   listPage = registeredCount() ? PAGE_REG : PAGE_NEAR;
   listOpen = true;
@@ -3524,8 +3429,7 @@ static void listTap(int x, int y) {
       delConfirm = -1;
       sbEdit = i;  // standby watts editor
     } else if (x >= CAP_X - 3) {
-      delConfirm = -1;
-      openCapEditor(i);  // rated capacity editor
+      return;  // capacity is automatic: nothing there to press
     } else {
       activeSlot = i;  // shown on the main screen after DONE
       saveSlots();
@@ -3673,17 +3577,14 @@ static void handleInput() {
     return;
   }
 
-  if (onList && (sbEdit >= 0 || capEdit >= 0)) {  // editors: act on press, repeat while held
+  if (onList && sbEdit >= 0) {  // standby editor: act on press, repeat while held
     static uint32_t nextRepeat = 0;
-    bool cap = capEdit >= 0;
     if (tapped) {
-      if (cap) capacityPress(tx, ty, false);
-      else standbyPress(tx, ty, false);
+      standbyPress(tx, ty, false);
       nextRepeat = millis() + 500;
     } else if (touch.isDown() && !touch.dragging() && due(nextRepeat)) {
-      if (cap) capacityPress(touch.x(), touch.y(), true);
-      else standbyPress(touch.x(), touch.y(), true);
-      nextRepeat = millis() + (cap ? 250 : 120);
+      standbyPress(touch.x(), touch.y(), true);
+      nextRepeat = millis() + 120;
     }
     return;
   }
@@ -3997,8 +3898,7 @@ static bool sdRestore() {
       slots[i].addr = kvGet(kv, p + "addr");
       slots[i].type = kvGet(kv, p + "type", "0").toInt();
       slots[i].name = kvGet(kv, p + "name");
-      String cap = kvGet(kv, p + "cap");
-      capWh[i] = cap.length() ? (uint32_t)cap.toInt() : capDefaultFor(slots[i].name);
+      capWh[i] = capDefaultFor(slots[i].name);  // automatic; a saved "cap" is ignored
       sbAC[i] = constrain((int)kvGet(kv, p + "sbac", String(SB_AC_DEFAULT)).toInt(), 0, (int)SB_MAX);
       sbDC[i] = constrain((int)kvGet(kv, p + "sbdc", String(SB_DC_DEFAULT)).toInt(), 0, (int)SB_MAX);
     }
@@ -4386,7 +4286,7 @@ static void handleSettingsForm() {
       if (!slots[i].valid()) continue;
       String n = String(i + 1);
       h += "<h3>" + n + "番 " + htmlEsc(deviceLabel(slots[i])) + "</h3><p class=s>" + slots[i].addr + "</p>";
-      h += "定格容量（Wh）<input name=cap" + n + " type=number min=0 max=99999 value='" + String(capWh[i]) + "'>";
+      h += "<p class=s>定格容量：" + (capWh[i] ? String(capWh[i]) + " Wh（機種から自動）" : String("不明な機種")) + "</p>";
       h += "AC 待機電力（W）<input name=sbac" + n + " type=number min=0 max=99 value='" + String((int)sbAC[i]) + "'>";
       h += "DC 待機電力（W）<input name=sbdc" + n + " type=number min=0 max=99 value='" + String((int)sbDC[i]) + "'>";
       h += String("<label><input type=radio name=active value=") + n + (i == activeSlot ? " checked" : "") +
@@ -4427,14 +4327,6 @@ static void handleSettingsSave() {
     for (int i = 0; i < MAX_SLOTS; i++) {
       if (!slots[i].valid()) continue;
       String n = String(i + 1);
-      if (web.hasArg("cap" + n)) {
-        uint32_t c = (uint32_t)constrain(web.arg("cap" + n).toInt(), 0L, (long)CAP_MAX);
-        if (c != capWh[i]) {
-          capWh[i] = c;
-          links[i].energy.remValid = false;  // remaining meter starts again from the %
-          links[i].energy.saveNow = true;
-        }
-      }
       if (web.hasArg("sbac" + n)) sbAC[i] = constrain((int)web.arg("sbac" + n).toInt(), 0, (int)SB_MAX);
       if (web.hasArg("sbdc" + n)) sbDC[i] = constrain((int)web.arg("sbdc" + n).toInt(), 0, (int)SB_MAX);
       saveStandby(i);
@@ -5340,11 +5232,8 @@ void setup() {
     flash = "SETTINGS RESTORED FROM SD";
     flashUntil = millis() + 5000;
   }
-  for (int i = 0; i < MAX_SLOTS; i++)  // first run of this version: rated capacity from the model
-    if (capWh[i] == UINT32_MAX) {
-      capWh[i] = capDefaultFor(slots[i].name);
-      saveStandby(i);
-    }
+  for (int i = 0; i < MAX_SLOTS; i++)  // rated capacity: always from the model (no manual value)
+    capWh[i] = capDefaultFor(slots[i].name);
 
   C_BG = M5.Display.color565(16, 20, 24);
   C_CARD = M5.Display.color565(30, 36, 44);
