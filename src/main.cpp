@@ -116,6 +116,14 @@ struct Status {
   int packCount = 0;   // R91 packs incl. the internal one
   int packCur = 0;     // R96 the pack R92-99 describe now
   int expSoc = -1;     // R99 that pack's own %
+  // BLUETTI Charger 1 / 2 (DC chargers), registers 15500-15631 as on the Tab5
+  int cgKind = 0;      // 0 = a power station, 1 / 2 = Charger 1 / 2
+  int cgSolarW = 0, cgSolarDV = 0, cgOutW = 0, cgOutDV = 0, cgOutCA = 0, cgAltW = 0, cgAltDV = 0;
+  int cgBatW = 0, cgBatDV = 0, cgSetDV = 0, cgSetW = 0, cgTopUpW = 0, cgRev = -1;
+  int cgState = 0, cgFault = 0, cgBatType = 0, cgCarDV = 0, cgR511 = 0, cgR512 = 0, cgR513 = 0;
+  int cgPortDV[6] = {}, cgPortW[6] = {};
+  int cgEnIn = 0, cgEnOut = 0;  // Charger 1 totals, 0.1 kWh
+  uint16_t cgEnRaw[4] = {};     // 15553-15556 as read (for the A/B choice on /charger)
 };
 static const char *flash = nullptr;              // short error shown in the header
 static volatile bool errorSoundPending = false;  // set by the Bluetooth task, played by the UI
@@ -139,6 +147,7 @@ static Preferences prefs;
 // CoreS3: 9 units held, the 10th refused with HCI 0x07 (memory capacity exceeded).
 static const int MAX_SLOTS = 9;
 static int slotLimit = MAX_SLOTS;
+extern int cg1Type;  // Charger 1 reading choices (below)
 static Device slots[MAX_SLOTS];
 static int activeSlot = -1;  // index of the station shown on the main screen, -1 = none
 
@@ -199,6 +208,14 @@ static uint32_t capDefaultFor(const String &name) {  // known models, 0 = unknow
       wh = e.wh;
     }
   return wh;
+}
+
+// "CHARGER 1..." / "Charger1..." -> 1, any other CHARGER -> 2, else 0
+static int chargerKind(const String &name) {
+  String k = modelKey(name);
+  int p = k.indexOf("CHARGER");
+  if (p < 0) return 0;
+  return k.length() > (unsigned)(p + 7) && k[p + 7] == '1' ? 1 : 2;
 }
 
 // Models with the old register layout (bluetti-bt-lib's BaseDeviceV1, and the
@@ -347,6 +364,7 @@ static void loadSlots() {
   }
   activeSlot = (int)prefs.getUChar("act", 0) - 1;
   slotLimit = constrain((int)prefs.getUChar("lim", MAX_SLOTS), 1, MAX_SLOTS);
+  cg1Type = prefs.getUChar("cg1t", 0) & 7;
   prefs.end();
   if (activeSlot < 0 || activeSlot >= MAX_SLOTS || !slots[activeSlot].valid()) {
     activeSlot = -1;
@@ -527,6 +545,7 @@ struct Link {
   int failedPolls = 0;
   bool v1 = false;  // old register layout (isV1Layout)
   volatile int selPack = 0;  // expansion: pack to show (R3006), 0 = leave it
+  int charger = 0;           // 1 / 2 = BLUETTI Charger 1 / 2 (by name, or by the model it reports)
   // why it is not connected, for the REGISTERED page: counts since boot
   uint16_t nConn = 0, nRead = 0, nHs = 0, nLost = 0, nFail = 0, nKey = 0;
   int lastLost = 0, lastFail = 0;  // NimBLE codes (520 = link lost, 531 = the unit ended it)
@@ -1064,6 +1083,124 @@ static bool pwGate(Link &L) {
   return true;
 }
 
+// ---- BLUETTI Charger 1 / 2, as on the Tab5 ----
+// Charger 2 per bluetti-bt-lib charger2.py: 15531 + 4k = DC1 solar, DC2 station,
+// DC3 car / alternator, DC4 battery port, DC5 / DC6 (DC HUB?) as volt, A, A, W
+// (signs: multiplier -1 on station, car and battery port); 15584 station SOC,
+// 15600 switches, 15603 charge voltage, 15620 charge power, 15626 reverse,
+// 15631 top-up W. Charger 1 (D400S) per the BLUETTI firmware notes, with the
+// three disputed items chosen by cg1Type (A/B, set on the /charger page).
+int cg1Type = 0;  // bit0 15513 = power(A)/volt(B), bit1 32-bit order, bit2 port mapping
+static bool cgWordState(uint16_t w, int &on, int &silent) {  // 15600: 2-bit switches, 1 on / 2 off
+  int a = w & 3, b = (w >> 2) & 3;
+  if ((a != 1 && a != 2) || (b != 1 && b != 2)) return false;  // unknown: never written over
+  on = a == 1;
+  silent = b == 1;
+  return true;
+}
+static void pollCharger(Link &L) {
+  Bytes a, s2, c, rv, mn;
+  int t = cg1Type;
+  bool okA, okS = false, okC = false, okR = false, okM = false;
+  Bytes p1, en;
+  bool okP = false, okE = false;
+  if (L.charger == 1) {
+    okA = readRegisters(L, 15510, 21, a);
+    okP = okA && readRegisters(L, 15531, 16, p1);
+    okE = okA && readRegisters(L, 15553, 4, en);
+  } else {
+    okA = readRegisters(L, 15531, 24, a);
+    okS = okA && readRegisters(L, 15584, 1, s2);
+    okR = okA && readRegisters(L, 15620, 12, rv);
+  }
+  okC = okA && readRegisters(L, 15600, 4, c);
+  okM = okA && !L.status.model.length() && readRegisters(L, 15500, 6, mn);
+  if (okA) {
+    Lock l;
+    Status &v = L.status;
+    v.cgKind = L.charger;
+    if (okM) {
+      String m = swapString(mn, 0, 12);
+      if (m.length()) v.model = m;
+    }
+    if (okC) {
+      int on, silent;
+      if (!L.busyAC && !L.busyDC) {
+        if (cgWordState(u16(c, 15600, 15600), on, silent)) {
+          v.acOn = on;   // AC button = POWER on a charger
+          v.dcOn = silent;  // DC button = SILENT
+        } else {
+          v.acOn = v.dcOn = -1;
+        }
+      }
+      v.cgSetDV = u16(c, 15600, 15603);
+    }
+    if (L.charger == 1) {
+      auto u = [&](uint16_t reg) { return (int)u16(a, 15510, reg); };
+      v.cgCarDV = u(15510);
+      v.cgR511 = u(15511);
+      v.cgR512 = u(15512);
+      v.cgR513 = u(15513);
+      v.cgBatType = u(15515);
+      v.cgFault = u(15516);
+      v.cgState = u(15526);
+      if (okP)
+        for (int k = 0; k < 4; k++) {
+          v.cgPortDV[k] = (int16_t)u16(p1, 15531, 15531 + 4 * k);
+          v.cgPortW[k] = (int16_t)u16(p1, 15531, 15534 + 4 * k);
+        }
+      if (okE) {
+        uint32_t i0 = u16(en, 15553, 15553), i1 = u16(en, 15553, 15554), o0 = u16(en, 15553, 15555), o1 = u16(en, 15553, 15556);
+        v.cgEnRaw[0] = i0, v.cgEnRaw[1] = i1, v.cgEnRaw[2] = o0, v.cgEnRaw[3] = o1;
+        v.cgEnIn = (t & 2) ? (int)((i0 << 16) | i1) : (int)((i1 << 16) | i0);
+        v.cgEnOut = (t & 2) ? (int)((o0 << 16) | o1) : (int)((o1 << 16) | o0);
+      }
+      int car = (t & 4) ? 2 : 0, st = (t & 4) ? 1 : 2;  // A: car DC1 / station DC3, B: car DC3 / station DC2
+      v.cgAltDV = v.cgCarDV;
+      v.cgAltW = abs(v.cgPortW[car]);
+      v.cgOutDV = v.cgR511;
+      v.cgOutW = (t & 1) ? abs(v.cgPortW[st]) : v.cgR513;
+      v.soc = -1;  // Charger 1 does not report the station's %
+    } else {
+      auto sg = [&](uint16_t reg) { return -(int)(int16_t)u16(a, 15531, reg); };
+      v.cgSolarDV = u16(a, 15531, 15531);
+      v.cgSolarW = u16(a, 15531, 15534);
+      v.cgOutDV = u16(a, 15531, 15535);
+      v.cgOutW = sg(15538);
+      v.cgAltDV = u16(a, 15531, 15539);
+      v.cgAltW = sg(15542);
+      v.cgBatDV = u16(a, 15531, 15543);
+      v.cgBatW = sg(15546);
+      for (int k = 0; k < 6; k++) {
+        v.cgPortDV[k] = (int16_t)u16(a, 15531, 15531 + 4 * k);
+        v.cgPortW[k] = (int16_t)u16(a, 15531, 15534 + 4 * k);
+      }
+      if (okS) {
+        int soc = u16(s2, 15584, 15584);
+        v.soc = (soc >= 0 && soc <= 100) ? soc : -1;  // 0xFFFF = no station
+      }
+      if (okR) {
+        v.cgSetW = u16(rv, 15620, 15620);
+        uint16_t w = u16(rv, 15620, 15626);
+        int mode = w >> 8, sw = w & 3;
+        v.cgRev = ((mode == 1 || mode == 2 || mode == 4) && (sw == 1 || sw == 2)) ? (sw == 1) : -1;
+        v.cgTopUpW = u16(rv, 15620, 15631);
+      }
+    }
+    // shared fields (Siri, the web page): what goes into the station counts as charging
+    v.dcIn = v.cgSolarW + (v.cgAltW > 0 ? v.cgAltW : 0);
+    v.dcOut = v.cgOutW > 0 ? v.cgOutW : 0;
+    v.acIn = v.acOut = 0;
+    v.hasLed = false;
+    v.ledMode = -1;
+    v.packCount = 0;
+    v.valid = true;
+    requestRender();
+  }
+  pollFailed(L, okA);
+  if (L.st == Link::Live) setConn(L, okA ? "CONNECTED" : L.conn);
+}
+
 // Old register layout (AC200L, AC300, EB3A, AC240 ...), as on the Tab5:
 // R10-21 model (plain ASCII), R36 DC in, R37 AC in, R38 AC out, R39 DC out,
 // R43 SOC; R3007 AC on, R3008 DC on. No pack V/A here, so the energy meter
@@ -1159,6 +1296,10 @@ static void pollV1(Link &L) {
 static void poll(Link &L) {
   pwService(L);
   if (pwGate(L)) return;
+  if (L.charger) {
+    pollCharger(L);
+    return;
+  }
   if (L.v1) {
     pollV1(L);
     return;
@@ -1332,10 +1473,13 @@ struct Advert {
 static QueueHandle_t advQueue;
 static const uint32_t SEEN_FRESH_MS = 15000;  // a station seen this recently is worth connecting to
 
-static bool isBluettiName(const std::string &n) {
-  static const char *prefixes[] = {"AORA", "EL", "AC", "EB", "EP", "PR", "AP", "Handsfree"};
+static bool isBluettiName(const std::string &n) {  // same rules as the Tab5
+  auto starts = [&](const char *p) { return strncasecmp(n.c_str(), p, strlen(p)) == 0; };
+  if (n.find("AORA") != std::string::npos || n.find("BLUETTI") != std::string::npos) return true;
+  if (starts("ELITE") || starts("APEX") || starts("HANDSFREE") || starts("CHARGER") || starts("PINA")) return true;
+  static const char *prefixes[] = {"EL", "AC", "EB", "EP", "PR", "AP"};
   for (auto p : prefixes)
-    if (n.rfind(p, 0) == 0 && n.size() > 6) return true;
+    if (starts(p) && n.size() > strlen(p) && isdigit((unsigned char)n[strlen(p)])) return true;
   return false;
 }
 
@@ -1426,6 +1570,7 @@ static bool doConnect(Link &L) {
   }
   L.nConn++;
   L.v1 = isV1Layout(L.dev.name);
+  L.charger = chargerKind(L.dev.name);
   NimBLERemoteService *svc = L.client->getService(SVC_UUID);
   if (!svc) {
     Serial.println("[ble] service FF00 not found");
@@ -1500,7 +1645,20 @@ static void doToggle(Link &L, uint16_t reg, int target, int was) {
   bool isAC = reg == REG_AC;
   Serial.printf("[ctrl No.%d] %s -> %s\n", (int)(&L - links) + 1, isAC ? "AC" : "DC", target ? "ON" : "OFF");
   if (L.v1) reg = isAC ? 3007 : 3008;  // old layout
-  bool ok = L.st == Link::Live && writeRegister(L, reg, target);
+  bool ok;
+  if (L.charger) {  // 15600: change only our two bits, and only over a word we understand
+    Bytes w;
+    int on, silent;
+    ok = L.st == Link::Live && readRegisters(L, 15600, 1, w) && cgWordState(u16(w, 15600, 15600), on, silent);
+    if (ok) {
+      if (isAC) on = target;
+      else silent = target;
+      uint16_t nw = (uint16_t)((u16(w, 15600, 15600) & ~0x000F) | (on ? 1 : 2) | ((silent ? 1 : 2) << 2));
+      ok = writeRegister(L, 15600, nw);
+    }
+  } else {
+    ok = L.st == Link::Live && writeRegister(L, reg, target);
+  }
   {
     Lock l;
     if (!ok) {
@@ -2285,8 +2443,74 @@ static void drawEnergy(int x) {
   }
 }
 
+// two label / value lines in one card (charger screens)
+static void drawInfoCard(int x, const char *l1, const String &v1, const char *l2, const String &v2) {
+  canvas.fillRoundRect(x, CARD_Y, COL_W, CARD_H, 10, C_CARD);
+  canvas.drawFastHLine(x + 10, CARD_Y + CARD_H / 2, COL_W - 20, C_LINE);
+  const char *ls[2] = {l1, l2};
+  const String *vs[2] = {&v1, &v2};
+  for (int i = 0; i < 2; i++) {
+    int cy = CARD_Y + 15 + i * 30;
+    canvas.setFont(&fLbl.font);
+    canvas.setTextColor(C_SUB);
+    canvas.setTextDatum(textdatum_t::middle_left);
+    canvas.drawString(ls[i], x + 10, cy);
+    canvas.setFont(&fVal.font);
+    canvas.setTextColor(C_TEXT);
+    canvas.setTextDatum(textdatum_t::middle_right);
+    canvas.drawString(*vs[i], x + COL_W - 10, cy + 1);
+  }
+}
+static String dv(int v) { return String(v / 10) + "." + String(abs(v) % 10) + "V"; }   // 0.1 V units
+static String sw(int w) { return (w > 0 ? "+" : "") + String(w) + "W"; }
+
+// BLUETTI Charger 1 / 2: the power to the station large, the sources in two
+// cards, POWER / SILENT where AC / DC are on a power station.
+static void renderCharger() {
+  const Status &v = S();
+  canvas.setFont(&fSoc.font);
+  String big = String(v.cgOutW > 0 ? v.cgOutW : 0);
+  int bw = canvas.textWidth(big);
+  canvas.setTextColor(v.cgOutW > 5 ? C_TEXT : C_SUB);
+  canvas.setTextDatum(textdatum_t::baseline_left);
+  canvas.drawString(big, 10, SOC_BASE);
+  canvas.setFont(&fPct.font);
+  canvas.drawString("W", 10 + bw + 4, SOC_BASE);
+  canvas.setFont(&fLbl.font);
+  canvas.setTextColor(C_SUB);
+  canvas.setTextDatum(textdatum_t::top_right);
+  canvas.drawString("TO STATION " + dv(v.cgOutDV), 312, 46);
+  canvas.setFont(&fHdr.font);
+  canvas.setTextColor(C_TEXT);
+  if (v.cgKind == 2) {
+    canvas.drawString(v.soc >= 0 ? "STATION " + String(v.soc) + "%" : String("NO STATION"), 312, 66);
+    drawInfoCard(COL_L, "SOLAR", String(v.cgSolarW) + "W", "CAR", sw(v.cgAltW));
+    drawInfoCard(COL_R, "BATT PORT", sw(v.cgBatW), "SET", v.cgSetDV ? dv(v.cgSetDV) : String("-"));
+  } else {
+    bool fault = v.cgFault != 0, work = v.cgState & 1;
+    canvas.setTextColor(fault ? C_RED : work ? C_GREEN : C_SUB);
+    canvas.drawString(fault ? "FAULT" : work ? "WORKING" : "STANDBY", 312, 66);
+    String bt = v.cgBatType == 1 ? "12V" : v.cgBatType == 2 ? "24V" : "-";
+    drawInfoCard(COL_L, "CAR", String(v.cgAltW) + "W", "CAR BATT", dv(v.cgCarDV) + " " + bt);
+    drawInfoCard(COL_R, "TOTAL IN", String(v.cgEnIn / 10) + "." + String(v.cgEnIn % 10) + "kWh", "TOTAL OUT",
+                 String(v.cgEnOut / 10) + "." + String(v.cgEnOut % 10) + "kWh");
+  }
+  curHasLed = curHasPack = false;
+  curRAC = R_AC;
+  curRDC = R_DC;
+  curTAC = T_AC;
+  curTDC = T_DC;
+  curRLED = curTLED = {0, 0, 0, 0};
+  drawSwitch(curRAC, v.cgKind == 1 ? "OUTPUT" : "POWER", v.acOn, A() && A()->busyAC);
+  drawSwitch(curRDC, "SILENT", v.dcOn, A() && A()->busyDC);
+}
+
 static void renderStatus() {
   drawMainHeader();
+  if (S().cgKind) {
+    renderCharger();
+    return;
+  }
 
   // charge: big number on the left, bar to its right
   bool have = S().soc >= 0;
@@ -3253,7 +3477,7 @@ static void handleRoot() {
   const char *ln[] = {"明るさ2", "明るさ5", "明るさ8", "全灯(10)"};
   for (int k = 0; k < 4; k++)
     h += "<a class=b href='/api/extlight?level=" + String(lv[k]) + "'>" + ln[k] + "</a>";
-  h += "<p><a href='/'>更新</a> ・ <a href='/settings'>設定</a> ・ <a href='/password'>パスワード</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
+  h += "<p><a href='/'>更新</a> ・ <a href='/settings'>設定</a> ・ <a href='/password'>パスワード</a> ・ <a href='/charger'>Charger</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
        "<a href='/shortcuts'>ショートカット</a> ・ <a href='/wifi'>Wi-Fi 設定</a></p>"
        "<script>fetch('/api/time?epoch='+Math.floor(Date.now()/1000))</script></body></html>";
   web.send(200, "text/html; charset=utf-8", h);
@@ -3820,7 +4044,7 @@ static void handleInput() {
     } else if (curTAC.hit(tx, ty)) {
       toggle(true);
     } else if (curTDC.hit(tx, ty)) {
-      if (S().dcOn == 1 && activeLive() && !A()->busyDC) {
+      if (S().dcOn == 1 && activeLive() && !A()->busyDC && !S().cgKind) {
         sndTap();
         dcHolding = true;  // DC off needs a 5 s hold
         dcHoldStart = millis();
@@ -4334,6 +4558,61 @@ static void sdPageTap(int x, int y) {
 }
 
 static String htmlEsc(const String &s);
+// ---- Charger page: live values and, for Charger 1, the A / B reading choices ----
+static void handleCharger() {
+  if (web.hasArg("t")) {  // flip one reading choice
+    int bit = web.arg("t").toInt();
+    if (bit >= 0 && bit <= 2) {
+      cg1Type ^= 1 << bit;
+      prefs.begin("bluetti", false);
+      prefs.putUChar("cg1t", (uint8_t)cg1Type);
+      prefs.end();
+    }
+  }
+  String h = PAGE_HEAD;
+  h += "<h2>Charger</h2>";
+  bool any = false;
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    Status v;
+    {
+      Lock l;
+      if (!slots[i].valid() || !links[i].charger) continue;
+      v = links[i].status;
+    }
+    any = true;
+    h += "<h3>" + String(i + 1) + "号機 " + htmlEsc(deviceLabel(slots[i])) + "</h3>";
+    if (v.cgKind == 2 || links[i].charger == 2) {
+      h += "<p>ソーラー " + String(v.cgSolarW) + " W ／ 車 " + String(v.cgAltW) + " W ／ ポータブル電源へ " +
+           String(v.cgOutW) + " W ／ 電池ポート " + String(v.cgBatW) + " W</p>";
+      h += "<p class=s>生の値（DC1〜DC6：電圧 0.1V・電力 W）：";
+      for (int k = 0; k < 6; k++) h += " DC" + String(k + 1) + " " + String(v.cgPortDV[k]) + "/" + String(v.cgPortW[k]);
+      h += "<br>DC HUB をお使いの方：HUB から何も使っていないときと使っているときで、DC5 / DC6 のどちらが動くか教えてください。</p>";
+    } else {
+      int t = cg1Type, car = (t & 4) ? 2 : 0, st = (t & 4) ? 1 : 2;
+      auto row = [&](int bit, const char *name, const String &a, const String &b) {
+        bool isB = t & (1 << bit);
+        return String("<tr><td>") + name + "</td><td" + (isB ? "" : " style='color:#4ade80'") + ">A: " + a +
+               "</td><td" + (isB ? " style='color:#4ade80'" : "") + ">B: " + b + "</td><td><a href='/charger?t=" +
+               String(bit) + "'>切替</a></td></tr>";
+      };
+      uint32_t inA = ((uint32_t)v.cgEnRaw[1] << 16) | v.cgEnRaw[0], inB = ((uint32_t)v.cgEnRaw[0] << 16) | v.cgEnRaw[1];
+      h += "<p class=s>BLUETTI アプリの数値に近い方を緑にしてください（「切替」で A ⇔ B）。</p><table>";
+      h += row(0, "ポータブル電源への電力", String(v.cgR513) + " W", String(abs(v.cgPortW[(t & 4) ? 1 : 2])) + " W");
+      h += row(1, "累計入力", String(inA / 10.0f, 1) + " kWh", String(inB / 10.0f, 1) + " kWh");
+      h += row(2, "車側 ／ 電源側の電力", String(abs(v.cgPortW[0])) + " W ／ " + String(abs(v.cgPortW[2])) + " W",
+               String(abs(v.cgPortW[2])) + " W ／ " + String(abs(v.cgPortW[1])) + " W");
+      h += "</table><p class=s>今の選び方：" + String((t & 1) ? "B" : "A") + " " + String((t & 2) ? "B" : "A") + " " +
+           String((t & 4) ? "B" : "A") + "（車 DC" + String(car + 1) + "・電源側 DC" + String(st + 1) + "）</p>";
+      h += "<p class=s>生の値：15510〜 車 " + String(v.cgCarDV) + " ／ 15511 " + String(v.cgR511) + " ／ 15512 " +
+           String(v.cgR512) + " ／ 15513 " + String(v.cgR513) + " ／ 状態 " + String(v.cgState) + " ／ 故障 " +
+           String(v.cgFault) + "</p>";
+    }
+  }
+  if (!any) h += "<p>Charger は登録されていません。</p>";
+  h += "<p><a href='/charger'>更新</a> ・ <a href='/'>戻る</a></p></body></html>";
+  web.send(200, "text/html; charset=utf-8", h);
+}
+
 // ---- Bluetooth password page: unlock / change a station's password, common password ----
 static String pwResText(PwRes r) {
   switch (r) {
@@ -4412,7 +4691,7 @@ static String htmlEsc(const String &s) {
 static void sendPage(const String &body) {
   String h = PAGE_HEAD;
   h += body;
-  h += "<p><a href='/'>操作</a> ・ <a href='/settings'>設定</a> ・ <a href='/password'>パスワード</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
+  h += "<p><a href='/'>操作</a> ・ <a href='/settings'>設定</a> ・ <a href='/password'>パスワード</a> ・ <a href='/charger'>Charger</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
        "<a href='/shortcuts'>ショートカット</a></p></body></html>";
   web.send(200, "text/html; charset=utf-8", h);
 }
@@ -5290,6 +5569,7 @@ static void handleShortcuts() {
 }
 
 static void sdWebRoutes() {
+  web.on("/charger", HTTP_GET, handleCharger);
   web.on("/password", HTTP_GET, handlePasswordForm);
   web.on("/password", HTTP_POST, handlePasswordSave);
   web.on("/settings", HTTP_GET, handleSettingsForm);
