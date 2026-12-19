@@ -112,6 +112,10 @@ struct Status {
   int ledMode = -1;    // 2007 built-in light: 0 off, 1 cool white, 2 warm white, 3 SOS; -1 none
   bool hasLed = false;
   bool locked = false;  // waiting for its Bluetooth password
+  // old-layout units with expansion batteries (AC200L / AC300 / AC240 + B300 ...):
+  int packCount = 0;   // R91 packs incl. the internal one
+  int packCur = 0;     // R96 the pack R92-99 describe now
+  int expSoc = -1;     // R99 that pack's own %
 };
 static const char *flash = nullptr;              // short error shown in the header
 static volatile bool errorSoundPending = false;  // set by the Bluetooth task, played by the UI
@@ -522,6 +526,7 @@ struct Link {
   bool energyFromCell = false;  // energy meter fed by battery-side watts
   int failedPolls = 0;
   bool v1 = false;  // old register layout (isV1Layout)
+  volatile int selPack = 0;  // expansion: pack to show (R3006), 0 = leave it
   // why it is not connected, for the REGISTERED page: counts since boot
   uint16_t nConn = 0, nRead = 0, nHs = 0, nLost = 0, nFail = 0, nKey = 0;
   int lastLost = 0, lastFail = 0;  // NimBLE codes (520 = link lost, 531 = the unit ended it)
@@ -1064,9 +1069,17 @@ static bool pwGate(Link &L) {
 // R43 SOC; R3007 AC on, R3008 DC on. No pack V/A here, so the energy meter
 // counts port watts plus the standby setting.
 static void pollV1(Link &L) {
-  Bytes a, e;
+  // expansion batteries: the chosen pack must be asserted every poll (R3006);
+  // a one-shot write does not stay (as on the Tab5)
+  int sel = L.selPack;
+  if (sel > 0) {
+    writeRegister(L, 3006, sel);
+    delay(250);  // give the BMS a moment to switch before reading
+  }
+  Bytes a, e, b;
   bool okA = readRegisters(L, 10, 34, a);
   bool okE = okA && uxQueueMessagesWaiting(cmdQueue) == 0 && readRegisters(L, 3007, 2, e);
+  bool okB = okA && uxQueueMessagesWaiting(cmdQueue) == 0 && readRegisters(L, 89, 11, b);  // R91 count, R96 cur, R99 %
   if (okA) {
     Lock l;
     Status &st = L.status;
@@ -1098,6 +1111,12 @@ static void pollV1(Link &L) {
     st.minFull = st.minEmpty = -1;
     st.hasLed = false;
     st.ledMode = -1;
+    if (okB) {
+      int pc = u16(b, 89, 91), pn = u16(b, 89, 96), ps = u16(b, 89, 99);
+      st.packCount = (pc >= 1 && pc <= 5) ? pc : 1;
+      st.packCur = (pn >= 1 && pn <= 5) ? pn : 0;
+      st.expSoc = (st.packCount > 1 && ps >= 0 && ps <= 100) ? ps : -1;
+    }
     if (okE) {
       if (!L.busyAC) st.acOn = u16(e, 3007, 3007) ? 1 : 0;
       if (!L.busyDC) st.dcOn = u16(e, 3007, 3008) ? 1 : 0;
@@ -1786,7 +1805,7 @@ static const Rect T_DC = {160, 166, 160, 90};
 // renderStatus fills these each frame; the touch handler reads them.
 static Rect curRAC = {COL_L, 172, COL_W, 64}, curRDC = {COL_R, 172, COL_W, 64}, curRLED = {0, 0, 0, 0};
 static Rect curTAC = {0, 166, 160, 90}, curTDC = {160, 166, 160, 90}, curTLED = {0, 0, 0, 0};
-static bool curHasLed = false;
+static bool curHasLed = false, curHasPack = false;  // third button: LIGHT, or PACK (expansion batteries)
 static const Rect R_HEAD = {0, 0, 200, 40};  // tap: next station, hold 2 s: station list
 static const uint32_t HEAD_HOLD_MS = 2000;
 
@@ -2310,7 +2329,8 @@ static void renderStatus() {
   drawPowerCard(COL_L, S().acIn, S().acOut);
   drawPowerCard(COL_R, S().dcIn, S().dcOut);
   curHasLed = S().hasLed;
-  if (curHasLed) {  // make room for a third button
+  curHasPack = !curHasLed && S().packCount > 1;
+  if (curHasLed || curHasPack) {  // make room for a third button
     curRAC = {COL_L, 172, 100, 64};
     curRDC = {110, 172, 100, 64};
     curRLED = {214, 172, 100, 64};
@@ -2328,6 +2348,18 @@ static void renderStatus() {
   drawSwitch(curRAC, "AC", S().acOn, A() && A()->busyAC);
   drawSwitch(curRDC, "DC", S().dcOn, A() && A()->busyDC);
   if (curHasLed) drawLight(curRLED, S().ledMode, A() && A()->busyLed);
+  if (curHasPack) {  // expansion batteries: which pack the % below belongs to; tap = next pack
+    const Rect &r = curRLED;
+    canvas.fillRoundRect(r.x, r.y, r.w, r.h, 14, C_OFF);
+    canvas.setTextColor(C_TEXT);
+    canvas.setTextDatum(textdatum_t::middle_center);
+    canvas.setFont(&fBtn.font);
+    canvas.drawString("PACK " + String(S().packCur > 0 ? S().packCur : 1) + "/" + String(S().packCount), r.x + r.w / 2,
+                      r.y + 22);
+    canvas.setFont(&fLbl.font);
+    canvas.drawString(S().expSoc >= 0 ? String(S().expSoc) + "%" : String(S().packCur == 1 ? "MAIN" : "--"),
+                      r.x + r.w / 2, r.y + r.h - 16);
+  }
 }
 
 // ---- station list ----
@@ -3774,6 +3806,12 @@ static void handleInput() {
       sndTap();
       energyMode = (energyMode + 1) % EM_COUNT;  // 1H -> TOTAL -> REMAIN -> TIME -> CLOCK -> BATT
       saveEnergyMode();
+      requestRender();
+    } else if (curHasPack && curTLED.hit(tx, ty) && A()) {
+      sndTap();
+      int n = S().packCount, c = A()->selPack > 0 ? A()->selPack : (S().packCur > 0 ? S().packCur : 1);
+      A()->selPack = c % n + 1;  // 1 -> 2 -> ... -> n -> 1; the BLE task writes R3006
+      A()->nextPoll = millis();
       requestRender();
     } else if (curHasLed && curTLED.hit(tx, ty)) {
       int m = S().ledMode;
