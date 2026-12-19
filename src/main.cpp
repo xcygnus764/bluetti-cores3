@@ -518,7 +518,7 @@ struct Link {
   int failedPolls = 0;
   bool v1 = false;  // old register layout (isV1Layout)
   // why it is not connected, for the REGISTERED page: counts since boot
-  uint16_t nConn = 0, nRead = 0, nHs = 0, nLost = 0, nFail = 0;
+  uint16_t nConn = 0, nRead = 0, nHs = 0, nLost = 0, nFail = 0, nKey = 0;
   int lastLost = 0, lastFail = 0;  // NimBLE codes (520 = link lost, 531 = the unit ended it)
   Status status;
   const char *conn = "SEARCHING";
@@ -688,6 +688,19 @@ static const uint32_t BLE_HANG_MS = 120000;
 static uint32_t respTimeoutMs = RESPONSE_TIMEOUT_MS;  // shorter while dumping
 static bool quietModbus = false;  // no per-register error lines while dumping
 
+// While one station is being read (up to 3 s per read), a station in the
+// middle of its key exchange must still get its replies: the unit ends the
+// link (code 531) if it waits too long, and a late reply can leave the two
+// sides with different keys. So every wait also serves the key exchanges.
+static void serveHandshakes(const Link *except) {
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    Link &H = links[i];
+    if (&H == except || H.st != Link::Handshake || !H.client || !H.client->isConnected()) continue;
+    Bytes ignored;
+    pumpRx(H, ignored);
+  }
+}
+
 static bool transact(Link &L, const Bytes &req, Bytes &frame) {
   uint16_t addr = (req[2] << 8) | req[3];
   if (!L.client || !L.client->isConnected()) return false;  // dead link: no write attempts
@@ -719,6 +732,7 @@ static bool transact(Link &L, const Bytes &req, Bytes &frame) {
           // different session keys (seen on the AORA10's first connection).
           // Waiting doesn't help; a fresh pairing does.
           Serial.printf("[ble %s] session key mismatch, pairing again\n", L.dev.addr.c_str());
+          L.nKey++;
           L.client->disconnect();
           return false;
         }
@@ -730,6 +744,7 @@ static bool transact(Link &L, const Bytes &req, Bytes &frame) {
       }
       return true;
     }
+    serveHandshakes(&L);
     delay(5);
   }
   if (!quietModbus) Serial.printf("[modbus %s] timeout (reg %u)\n", L.dev.addr.c_str(), addr);
@@ -1472,7 +1487,7 @@ static void bleStep() {
           L.retryAt = millis() + 1000;
           break;
         }
-        if (due(L.nextPoll)) {
+        if (due(L.nextPoll) && !anyHandshake) {  // a key exchange in progress goes first
           L.nextPoll = millis() + pollInterval(L);
           poll(L);
         }
@@ -2186,8 +2201,8 @@ static void renderRegistered() {
     {  // why it keeps dropping: c connects, r reads failed, h key timeouts, l lost (code), f connect fails (code)
       const Link &K = links[i];
       char dg[64];
-      snprintf(dg, sizeof(dg), "c%u r%u h%u l%u:%d f%u:%d", K.nConn, K.nRead, K.nHs, K.nLost, K.lastLost, K.nFail,
-               K.lastFail);
+      snprintf(dg, sizeof(dg), "c%u r%u k%u h%u l%u:%d f%u:%d", K.nConn, K.nRead, K.nKey, K.nHs, K.nLost, K.lastLost,
+               K.nFail, K.lastFail);
       if (regDiag) sub = dg;
       else if (K.st != Link::Live || strcmp(K.conn, "CONNECTED") != 0) sub = String(K.conn);
     }
@@ -2495,7 +2510,7 @@ static void capacityPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-19b"
+#define FW_VER "2026-12-19c"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
