@@ -978,7 +978,7 @@ static void pollV1(Link &L) {
   Bytes a, e, b;
   bool okA = readRegisters(L, 10, 34, a);
   bool okE = okA && uxQueueMessagesWaiting(cmdQueue) == 0 && readRegisters(L, 3007, 2, e);
-  bool okB = okA && uxQueueMessagesWaiting(cmdQueue) == 0 && readRegisters(L, 89, 11, b);  // R91 count, R96 cur, R99 %
+  bool okB = okA && uxQueueMessagesWaiting(cmdQueue) == 0 && readRegisters(L, 89, 11, b);  // R91 count, R95 temp, R96 cur, R99 %
   if (okA) {
     Lock l;
     Status &st = L.status;
@@ -1006,8 +1006,11 @@ static void pollV1(Link &L) {
     st.dcOut = u16(a, 10, 39);
     int in = st.acIn + st.dcIn, out = st.acOut + st.dcOut;
     st.chgState = in > out ? 1 : out > 0 ? 2 : 0;
-    st.packV100 = st.packI = -1;
     st.minFull = st.minEmpty = -1;
+    if (!okB) {
+      st.packTemp = -100;
+      st.packV100 = st.packI = -1;
+    }
     st.hasLed = false;
     st.ledMode = -1;
     if (okB) {
@@ -1015,6 +1018,12 @@ static void pollV1(Link &L) {
       st.packCount = (pc >= 1 && pc <= 5) ? pc : 1;
       st.packCur = (pn >= 1 && pn <= 5) ? pn : 0;
       st.expSoc = (st.packCount > 1 && ps >= 0 && ps <= 100) ? ps : -1;
+      int tc = u16(b, 89, 95);  // degrees C as is (AC200L dump: 21 = R121 - 41), as on the Tab5
+      st.packTemp = (tc >= 1 && tc <= 80) ? tc : -100;
+      int pv = u16(b, 89, 92);  // pack volts: AC200L 0.01 V (5122), AC240 0.1 V (519)
+      if (pv >= 100 && pv <= 700) pv *= 10;
+      st.packV100 = (pv >= 1000 && pv < 7000) ? pv : -1;
+      st.packI = abs((int16_t)u16(b, 89, 93));  // 0.1 A; direction from in / out (sign not confirmed)
     }
     if (okE) {
       if (!L.busyAC) st.acOn = u16(e, 3007, 3007) ? 1 : 0;
@@ -1081,6 +1090,31 @@ static void poll(Link &L) {
     L.packReadAt = millis();
     okD = readRegisters(L, 6005, 5, d);  // 6005 pack %, 6007 temperature (raw - 41)
   }
+  // Battery temperature, same search as the Tab5 (raw - 41 = C, 1..120 valid):
+  // 6007; else 6305 (AORA30mini and others); else the probe right after the
+  // cell voltages in the 6300 block (AC50B: cells 6302-6308, temp 6309);
+  // else 6115 (AC60 / AC60P); else 6120 (AORA10, where 6115 is 0).
+  int traw = -1;
+  if (okD) {
+    traw = u16(d, 6005, 6007);
+    Bytes t;
+    if ((traw < 1 || traw > 120) && !cmdWaiting() && readRegisters(L, 6300, 18, t)) {
+      traw = u16(t, 6300, 6305);
+      if (traw < 1 || traw > 120) {
+        int k = 0;
+        while (k < 15) {
+          int mv = u16(t, 6300, 6302 + k);
+          if (mv < 2000 || mv > 4500) break;
+          k++;
+        }
+        if (k >= 3 && k < 15) traw = u16(t, 6300, 6302 + k);
+      }
+    }
+    if ((traw < 1 || traw > 120) && !cmdWaiting() && readRegisters(L, 6115, 6, t)) {
+      traw = u16(t, 6115, 6115);
+      if (traw < 1 || traw > 120) traw = u16(t, 6115, 6120);
+    }
+  }
   watchTick(L);
 
   {
@@ -1111,7 +1145,6 @@ static void poll(Link &L) {
         st.packSoc = u16(d, 6005, 6005);
         // 6007 = temperature raw; value - 41 = C (AORA300). Some models (AORA10)
         // return 0 here and have no battery temperature: treat that as unknown.
-        int traw = u16(d, 6005, 6007);
         st.packTemp = (traw >= 1 && traw <= 120) ? traw - 41 : -100;
         int li = (int)(&L - links);
         Serial.printf("[pack No.%d] 6005..6009 = %d %d %d %d %d | temp=%s\n", li + 1, u16(d, 6005, 6005),
@@ -2769,7 +2802,7 @@ static void capacityPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-19e"
+#define FW_VER "2026-12-19f"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
