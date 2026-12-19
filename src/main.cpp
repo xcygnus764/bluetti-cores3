@@ -38,6 +38,15 @@
 #include <vector>
 
 #include "bluetti_crypto.h"
+
+// The build must match MAX_SLOTS (platformio.ini build_flags). Without these
+// a build with an old platformio.ini registers 9 but connects only 4 or 5.
+#if !defined(CONFIG_BT_NIMBLE_MAX_CONNECTIONS) || CONFIG_BT_NIMBLE_MAX_CONNECTIONS < 9
+#error "platformio.ini: build_flags needs -DCONFIG_BT_NIMBLE_MAX_CONNECTIONS=9 (use the platformio.ini from this repo)"
+#endif
+#if !defined(NIMBLE_MAX_ACT) || NIMBLE_MAX_ACT < 10
+#error "platformio.ini: build_flags needs -DNIMBLE_MAX_ACT=10 and extra_scripts pre:scripts/nimble_max_act.py"
+#endif
 #include "fonts.h"
 
 SET_LOOP_TASK_STACK_SIZE(16 * 1024);
