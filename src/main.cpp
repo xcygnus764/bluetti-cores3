@@ -3034,6 +3034,7 @@ static void pairStart() {
   evLog("pair: waiting for a Tab5 (2 min)");
   requestRender();
 }
+static void pairApplyLog(const String &nick, bool autoSend);
 static void pairAnswer(bool ok) {
   if (pairPhase != 2) return;
   String p;
@@ -3042,9 +3043,10 @@ static void pairAnswer(bool ok) {
     p = pairPending;
   }
   // DP2\n<tab5>\n<num>\n<key>\n then (from 2026-12-22j) the Tab5's Wi-Fi: ssid1, pass1, ssid2, pass2, pref
-  String f[9];
+  // ... then (from 2026-12-22m) the log sender's nickname and auto-send (/logs page)
+  String f[11];
   int pos = 0;
-  for (int k = 0; k < 9; k++) {
+  for (int k = 0; k < 11; k++) {
     int n = p.indexOf('\n', pos);
     if (n < 0) break;
     f[k] = p.substring(pos, n);
@@ -3079,6 +3081,7 @@ static void pairAnswer(bool ok) {
       wifiApplyAt = millis() + 4000;  // let the Tab5 read the answer first
       evLog("pair: Wi-Fi settings copied from the Tab5");
     }
+    if (f[9].length()) pairApplyLog(f[9], f[10] == "1");
   } else {
     pairState->setValue("2");
     evLog("pair: refused");
@@ -3443,7 +3446,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-22l"
+#define FW_VER "2026-12-22m"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -3882,6 +3885,13 @@ static void loadLogPrefs() {
   logNick = p.getString("nick", "");
   logAuto = p.getBool("auto", false);
   p.end();
+}
+static void saveLogPrefs();
+static void pairApplyLog(const String &nick, bool autoSend) {  // pairing: the Tab5's log sender settings
+  logNick = nick.substring(0, 20);
+  logAuto = autoSend;
+  saveLogPrefs();
+  evLog("pair: log nickname and auto-send copied from the Tab5");
 }
 static void saveLogPrefs() {
   Preferences p;
