@@ -3465,7 +3465,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-22p"
+#define FW_VER "2026-12-23a"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -3497,7 +3497,24 @@ static void render() {
 }
 
 // ---- sounds (CoreS3 speaker). SOUND_VOLUME 0 = silent ----
-static const uint8_t SOUND_VOLUME = 120;  // 0-255
+// Sound volume 0 (off) - 10, saved in "ui"/"vol". Level 5 = 120 of 255 (the old fixed volume).
+static uint8_t sndVol = 5;
+static void applyVol() { M5.Speaker.setVolume(sndVol * 24); }
+static void loadVol() {
+  Preferences p;
+  p.begin("ui", true);
+  sndVol = p.getUChar("vol", 5);
+  p.end();
+  if (sndVol > 10) sndVol = 5;
+  applyVol();
+}
+static void saveVol() {
+  Preferences p;
+  p.begin("ui", false);
+  p.putUChar("vol", sndVol);
+  p.end();
+  sdSettingsDirty = true;
+}
 
 static void sndTap() {  // every tap: short high "pi"
   M5.Speaker.tone(2093, 25, 0, true);
@@ -5225,6 +5242,7 @@ static String settingsText() {
   s += "ui.lang=" + String(uiLang) + "\n";
   s += "ui.touch=" + String(touchHold) + "\n";
   s += "ui.look=" + String(uiLook) + "\n";
+  s += "ui.vol=" + String(sndVol) + "\n";
   if (wxZip.length()) s += "weather.zip=" + wxZip + "\n";
   s += "wifi.ssid=" + wifiSsid + "\n";
   s += "wifi.pass=" + wifiPass + "\n";
@@ -5317,6 +5335,9 @@ static bool sdRestore() {
   touchHold = constrain((int)kvGet(kv, "ui.touch", "0").toInt(), 0, 2);
   uiLook = constrain((int)kvGet(kv, "ui.look", "0").toInt(), 0, 2);
   applyLook();
+  sndVol = constrain((int)kvGet(kv, "ui.vol", "5").toInt(), 0, 10);
+  applyVol();
+  saveVol();
   if (kvGet(kv, "weather.zip").length() == 7 && kvGet(kv, "weather.zip") != wxZip) {
     wxZip = kvGet(kv, "weather.zip");
     wxLat = wxLon = 0;
@@ -5818,6 +5839,10 @@ static void handleSettingsForm() {
     for (int k = 0; k < 3; k++) h += String("<option value=") + k + (touchHold == k ? " selected" : "") + ">" + tn[k] + "</option>";
   }
   h += "</select>";
+  h += "操作音の音量<select name=vol>";
+  for (int k = 0; k <= 10; k++)
+    h += String("<option value=") + k + (sndVol == k ? " selected" : "") + ">" + (k == 0 ? String("0（消音）") : String(k)) + "</option>";
+  h += "</select>";
   h += "<h3>Wi-Fi</h3>ネットワーク名（SSID）<input name=ssid value='" + htmlEsc(wifiSsid) +
        "'>パスワード<input name=pass type=password placeholder='変えない場合は空欄'>"
        "<p class=s>2つめのネットワーク（車の iPhone と家の Wi-Fi など）</p>ネットワーク名 2<input name=ssid2 value='" +
@@ -5864,6 +5889,15 @@ static void handleSettingsSave() {
   if (web.hasArg("bright")) {
     brightMode = constrain((int)web.arg("bright").toInt(), 0, BR_COUNT - 1);
     saveBrightMode();
+  }
+  if (web.hasArg("vol")) {
+    int v = constrain((int)web.arg("vol").toInt(), 0, 10);
+    if (v != sndVol) {
+      sndVol = v;
+      applyVol();
+      saveVol();
+      sndTap();  // hear the new level
+    }
   }
   if (web.hasArg("wxzip")) {
     String z = web.arg("wxzip");
@@ -6767,7 +6801,7 @@ void setup() {
   // The CoreS3 panel is landscape (320x240) at its default rotation 0.
   // Make sure we end up landscape whatever the library default is.
   if (M5.Display.width() < M5.Display.height()) M5.Display.setRotation(M5.Display.getRotation() ^ 1);
-  M5.Speaker.setVolume(SOUND_VOLUME);
+  loadVol();
   M5.Display.setBrightness(0);
   dataLock = xSemaphoreCreateRecursiveMutex();
   clockFromRtc();
@@ -6997,7 +7031,7 @@ void loop() {
 // ---- settings from the Tab5's screen (requests over the Tab5 link) ----
 static String cfgJson() {
   String j = "{\"lang\":" + String(uiLang) + ",\"look\":" + String(uiLook) + ",\"touch\":" + String(touchHold) +
-             ",\"bright\":" + String(brightMode) + ",\"limit\":" + String(slotLimit) + ",\"max\":" + String(MAX_SLOTS) +
+             ",\"bright\":" + String(brightMode) + ",\"vol\":" + String(sndVol) + ",\"limit\":" + String(slotLimit) + ",\"max\":" + String(MAX_SLOTS) +
              ",\"nick\":" + jsonQ(logNick) + ",\"auto\":" + String(logAuto ? 1 : 0) +
              ",\"wx\":" + String((wxZip.length() == 7 || wxLat != 0 || wxLon != 0) ? 1 : 0) + ",\"ssid1\":" + jsonQ(wifiSsid) +
              ",\"ssid2\":" + jsonQ(wifiSsid2) + ",\"pref\":" + String(wifiPref) + ",\"units\":[";
@@ -7038,6 +7072,12 @@ static String settingsCall(const String &route, const String &q, int slot) {
     if (qArg(q, "bright").length()) {
       brightMode = constrain((int)qArg(q, "bright").toInt(), 0, BR_COUNT - 1);
       saveBrightMode();
+    }
+    if (qArg(q, "vol").length()) {
+      sndVol = constrain((int)qArg(q, "vol").toInt(), 0, 10);
+      applyVol();
+      saveVol();
+      sndTap();  // the CoreS3 beeps at the new level
     }
     applyLook();
     Preferences p;
