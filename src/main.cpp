@@ -1897,6 +1897,8 @@ static const char *const JA[][2] = {
     {"READING...", "読み取り中…"}, {"MAIN", "本体"}, {"CHARGER", "充電器"}, {"NONE", "なし"},
     // prefixes (end in a space): the rest of the text is kept
     {"TO STATION ", "号機へ "}, {"BATT ", "電池 "}, {"PACK ", "パック "}, {"MAX ", "最大 "},
+    // suffixes (start with a space): the number in front is kept
+    {" FOUND", " 台"},
 };
 static String tr(const String &s) {
   if (uiLang != 0 || !s.length()) return s;
@@ -1905,6 +1907,10 @@ static String tr(const String &s) {
   for (auto &e : JA) {
     size_t n = strlen(e[0]);
     if (n && e[0][n - 1] == ' ' && s.startsWith(e[0])) return String(e[1]) + s.substring(n);
+  }
+  for (auto &e : JA) {
+    size_t n = strlen(e[0]);
+    if (n > 1 && e[0][0] == ' ' && s.endsWith(e[0])) return s.substring(0, s.length() - n) + e[1];
   }
   // "D+ON  BATT 30%" style: translate a known prefix after the first word gap
   int g = s.indexOf("  ");
@@ -2163,7 +2169,7 @@ static void drawMainHeader() {
   drawT(title, tx, 16);
   if (registeredCount() >= 2) {
     canvas.setTextColor(C_SUB);
-    drawT(">", tx + canvas.textWidth(title) + 6, 16);
+    drawT(">", tx + textWidthT(title) + 6, 16);
   }
 
   // CoreS3 battery: outline + fill + percent (green while charging)
@@ -2413,7 +2419,7 @@ static void drawEnergy(int x) {
     canvas.setTextColor(clockValid() ? C_TEXT : C_SUB);
     canvas.setTextDatum(textdatum_t::baseline_center);
     canvas.setFont(&fClk.font);  // 52 px: digits are 46 px tall, centred in the 62 px panel
-    if (canvas.textWidth(t) > R - x - 12) canvas.setFont(&fBtn.font);
+    if (textWidthT(t) > R - x - 12) canvas.setFont(&fBtn.font);
     drawT(t, (x + R) / 2, Y + (H + 46) / 2);
     return;
   }
@@ -2498,7 +2504,7 @@ static void drawEnergy(int x) {
     canvas.setTextDatum(textdatum_t::middle_right);
     canvas.setTextColor(C_SUB);
     drawT(unit[i], R - 9, cy + 3);
-    int uw = canvas.textWidth(unit[i]);
+    int uw = textWidthT(unit[i]);
     canvas.setFont(&fBtn.font);
     canvas.setTextColor(bright[i] ? C_TEXT : C_SUB);
     drawT(num[i], R - 9 - uw - 4, cy + 1);
@@ -2532,7 +2538,7 @@ static void renderCharger() {
   const Status &v = S();
   canvas.setFont(&fSoc.font);
   String big = String(v.cgOutW > 0 ? v.cgOutW : 0);
-  int bw = canvas.textWidth(big);
+  int bw = textWidthT(big);
   canvas.setTextColor(v.cgOutW > 5 ? C_TEXT : C_SUB);
   canvas.setTextDatum(textdatum_t::baseline_left);
   drawT(big, 10, SOC_BASE);
@@ -2584,13 +2590,13 @@ static void renderStatus() {
   int soc = constrain(S().soc, 0, 100);
   String s = have ? String(soc) : String("--");
   canvas.setFont(&fSoc.font);
-  int sw = canvas.textWidth(s);
+  int sw = textWidthT(s);
   canvas.setTextColor(have ? C_TEXT : C_SUB);
   canvas.setTextDatum(textdatum_t::baseline_left);
   drawT(s, 10, SOC_BASE);
   canvas.setFont(&fPct.font);
   drawT("%", 10 + sw + 4, SOC_BASE);
-  drawEnergy(10 + sw + 4 + canvas.textWidth("%") + 10);
+  drawEnergy(10 + sw + 4 + textWidthT("%") + 10);
 
   // While DC is being held off, the finger covers the DC button: show the
   // countdown large across the top instead, over the charge display.
@@ -2669,7 +2675,7 @@ static void drawListHeader(const char *title, const char *sub) {
   canvas.setTextDatum(textdatum_t::middle_left);
   drawT(title, 10, 18);
   if (sub) {
-    int w = canvas.textWidth(title);
+    int w = textWidthT(title);
     canvas.setFont(&fLbl.font);
     canvas.setTextColor(C_SUB);
     drawT(sub, 10 + w + 8, 19);
@@ -2687,7 +2693,7 @@ static void drawHeaderButton(const Rect &r, const char *t, uint16_t bg, uint16_t
 static void drawListFlash() {  // feedback ("ADDED AS No.2" etc.) over the title
   if (!(flash && millis() < flashUntil)) return;
   canvas.setFont(&fLbl.font);
-  int w = canvas.textWidth(flash) + 16;
+  int w = textWidthT(flash) + 16;
   canvas.fillRoundRect(6, 4, w, 28, 8, C_CARD);
   canvas.setTextColor(C_AMBER);
   canvas.setTextDatum(textdatum_t::middle_left);
@@ -2754,10 +2760,10 @@ static void renderRegistered() {
     canvas.setTextColor(C_TEXT);
     String name = deviceLabel(slots[i]);
     drawT(name, REG_X + 40, y + 14);
-    int nameEnd = REG_X + 40 + canvas.textWidth(name);
+    int nameEnd = REG_X + 40 + textWidthT(name);
     canvas.setFont(&fLbl.font);
     canvas.setTextColor(act ? C_TEXT : C_SUB);
-    if (nameEnd + 8 + canvas.textWidth("00:00") < CAP_X - 4)
+    if (nameEnd + 8 + textWidthT("00:00") < CAP_X - 4)
       drawT(slots[i].addr.substring(12), nameEnd + 8, y + 15);  // end of the address
     // connection dot, rated capacity and standby watts underneath
     uint16_t dot = links[i].st == Link::Live ? C_GREEN : links[i].st == Link::Handshake ? C_AMBER : C_LINE;
@@ -3121,7 +3127,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-22b"
+#define FW_VER "2026-12-22c"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
