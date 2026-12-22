@@ -3452,6 +3452,109 @@ static void handleLogs() {
   sendPage(h);
 }
 
+
+// ---- data API for a PC analyzer (DisplayPlusCollector), as on the Tab5 ----
+// /api/info  -> {"version":..,"columns":..,"units":[{"n":1,"name":..,"model":..,"connected":..}]}
+// /api/days  -> {"days":[{"d":"20261221","size":12345},...]}  (oldest first)
+// /api/csv?d=YYYYMMDD[&from=BYTES] -> that day's record (Tab5 columns) from byte BYTES on;
+//    X-File-Size = the whole size. Read only; never the settings file.
+// /api/units -> every unit with its live values (for a Tab5 that shows this CoreS3's units)
+static String jsonQ(const String &s) {
+  String o = "\"";
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') o += '\\';
+    o += (unsigned char)c < 32 ? ' ' : c;
+  }
+  return o + "\"";
+}
+static void apiJson(const String &j) {
+  web.sendHeader("Access-Control-Allow-Origin", "*");
+  web.send(200, "application/json", j);
+}
+static void handleApiInfo() {
+  String j = "{\"version\":" + jsonQ(String("cores3 ") + FW_VER) +
+             ",\"columns\":\"time,unit,model,soc,ac_in,dc_in,ac_out,dc_out,pack_v,pack_a,temp_c,rem_wh\",\"units\":[";
+  {
+    Lock l;
+    bool first = true;
+    for (int i = 0; i < MAX_SLOTS; i++) {
+      if (!slots[i].valid()) continue;
+      j += String(first ? "" : ",") + "{\"n\":" + String(i + 1) + ",\"name\":" + jsonQ(deviceLabel(slots[i])) +
+           ",\"model\":" + jsonQ(links[i].status.model) + ",\"connected\":" + (links[i].st == Link::Live ? "true" : "false") + "}";
+      first = false;
+    }
+  }
+  apiJson(j + "]}");
+}
+static void handleApiDays() {
+  std::vector<std::pair<String, size_t>> days;
+  if (sdOk) {
+    File top = SD.open("/bluetti/data");
+    for (File y = top ? top.openNextFile() : File(); y; y = top.openNextFile()) {
+      if (!y.isDirectory()) continue;
+      String yp = String("/bluetti/data/") + y.name();
+      File yd = SD.open(yp.c_str());
+      for (File m = yd ? yd.openNextFile() : File(); m; m = yd.openNextFile()) {
+        if (!m.isDirectory()) continue;
+        File md = SD.open((yp + "/" + m.name()).c_str());
+        for (File f = md ? md.openNextFile() : File(); f; f = md.openNextFile()) {
+          String n = f.name();
+          if (!f.isDirectory() && n.length() == 12 && n.endsWith(".csv")) days.push_back({n.substring(0, 8), f.size()});
+        }
+      }
+    }
+  }
+  std::sort(days.begin(), days.end(), [](const std::pair<String, size_t> &a, const std::pair<String, size_t> &b) { return a.first < b.first; });
+  String j = "{\"days\":[";
+  for (size_t i = 0; i < days.size(); i++)
+    j += String(i ? "," : "") + "{\"d\":\"" + days[i].first + "\",\"size\":" + String((unsigned long)days[i].second) + "}";
+  apiJson(j + "]}");
+}
+static void handleApiCsv() {
+  String d = web.arg("d");
+  bool ok = d.length() == 8;
+  for (size_t i = 0; ok && i < 8; i++) ok = isdigit((unsigned char)d[i]);
+  if (!ok || !sdOk) {
+    web.send(400, "text/plain", "d=YYYYMMDD required");
+    return;
+  }
+  String path = "/bluetti/data/" + d.substring(0, 4) + "/" + d.substring(4, 6) + "/" + d + ".csv";
+  File f = SD.open(path.c_str(), FILE_READ);
+  if (!f) {
+    web.send(404, "text/plain", "not found");
+    return;
+  }
+  size_t size = f.size();
+  long from = web.arg("from").toInt();
+  if (from > 0) f.seek(min((size_t)from, size));
+  web.sendHeader("X-File-Size", String((unsigned long)size));
+  web.sendHeader("Access-Control-Allow-Origin", "*");
+  web.sendHeader("Access-Control-Expose-Headers", "X-File-Size");
+  web.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  web.send(200, "text/csv; charset=utf-8", "");
+  static uint8_t buf[2048];
+  int k;
+  while ((k = f.read(buf, sizeof(buf))) > 0) web.sendContent((const char *)buf, k);
+  f.close();
+  web.sendContent("");
+}
+static void handleApiUnits() {
+  String j = "{\"device\":\"cores3\",\"version\":" + jsonQ(FW_VER) + ",\"units\":[";
+  bool first = true;
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    bool valid;
+    {
+      Lock l;
+      valid = slots[i].valid();
+    }
+    if (!valid) continue;
+    j += String(first ? "" : ",") + statusJson(i);
+    first = false;
+  }
+  apiJson(j + "]}");
+}
+
 static void sdWebRoutes();
 
 static void webBegin() {
@@ -3472,6 +3575,10 @@ static void webBegin() {
   web.on("/api/dc", [] { handleSwitch(false); });
   web.on("/api/say", [] { webText(200, sayStatus(webSlot())); });
   web.on("/api/status", [] { web.send(200, "application/json", statusJson(webSlot())); });
+  web.on("/api/info", HTTP_GET, handleApiInfo);
+  web.on("/api/days", HTTP_GET, handleApiDays);
+  web.on("/api/csv", HTTP_GET, handleApiCsv);
+  web.on("/api/units", HTTP_GET, handleApiUnits);
   sdWebRoutes();
   web.onNotFound([] { webText(404, "not found"); });
   web.begin();
