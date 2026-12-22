@@ -2019,7 +2019,7 @@ static const uint32_t HEAD_HOLD_MS = 2000;
 static const Rect R_DONE = {246, 4, 68, 28};
 static const Rect R_ADD = {164, 4, 76, 28};  // registered page: go to nearby
 static const Rect R_WIFI = {98, 4, 60, 28};  // registered page: Wi-Fi page
-static const Rect R_WIFI_SETUP = {6, 190, 150, 44}, R_WIFI_ONOFF = {164, 190, 150, 44};
+static const Rect R_WIFI_SETUP = {6, 190, 98, 44}, R_WIFI_TAB5 = {111, 190, 98, 44}, R_WIFI_ONOFF = {216, 190, 98, 44};
 // registered page: 4 full-width rows
 static const int REG_X = 6, REG_W = 308, REG_TOP = 40, REG_ROW = 50;
 static const int CAP_X = 164, CAP_W = 44, SET_X = 212, SET_W = 44, DEL_X = 260, DEL_W = 50;  // buttons in a row
@@ -2849,6 +2849,123 @@ static void renderNearby() {
 // Wi-Fi page: state, address, setup access point, on/off
 static const Rect R_SD_BTN = {164, 4, 76, 28};  // Wi-Fi page: SD card page
 
+static uint32_t wifiApplyAt = 0;  // apply new settings a moment after answering the form
+// ---- sharing the Tab5's Wi-Fi: pairing over Bluetooth ----
+// Wi-Fi page > TAB5: this CoreS3 advertises "DPCoreS3-<id>" with a small GATT
+// service for 2 minutes. A Tab5 that taps it writes its Wi-Fi settings; they
+// are only taken after OK here, so a nearby stranger's Tab5 cannot set them.
+// Payload: "DP1\n<tab5 name>\n<ssid1>\n<pass1>\n<ssid2>\n<pass2>\n<pref>\n".
+// State characteristic: "0" waiting, "1" taken, "2" refused.
+static const char *PAIR_SVC = "8c3e0001-5d2a-4b1e-9f6a-0d1f2e3c4b5a";
+static const char *PAIR_DATA = "8c3e0002-5d2a-4b1e-9f6a-0d1f2e3c4b5a";
+static const char *PAIR_STATE = "8c3e0003-5d2a-4b1e-9f6a-0d1f2e3c4b5a";
+static NimBLEServer *pairSrv = nullptr;
+static NimBLECharacteristic *pairState = nullptr;
+static volatile int pairPhase = 0;  // 0 off, 1 waiting for a Tab5, 2 asking OK?
+static String pairPending, pairFrom;
+static uint32_t pairUntil = 0;
+static String pairTab5;  // the Tab5 this CoreS3 follows (saved; empty = on its own)
+static String deviceId() {  // 6 hex digits, the same in the advert and in /api/units
+  uint64_t m = ESP.getEfuseMac();
+  char b[8];
+  snprintf(b, sizeof b, "%02X%02X%02X", (uint8_t)(m >> 24), (uint8_t)(m >> 32), (uint8_t)(m >> 40));
+  return b;
+}
+class PairCb : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic *c) override {
+    std::string v = c->getValue();
+    if (pairPhase != 1 || v.compare(0, 4, "DP1\n") != 0) return;
+    Lock l;
+    pairPending = String(v.c_str());
+    int a = pairPending.indexOf('\n') + 1, b = pairPending.indexOf('\n', a);
+    pairFrom = b > a ? pairPending.substring(a, b) : String("Tab5");
+    pairPhase = 2;
+    pairUntil = millis() + 60000;  // a minute to answer
+    requestRender();
+  }
+};
+static void pairStop() {
+  NimBLEDevice::getAdvertising()->stop();
+  pairPhase = 0;
+  requestRender();
+}
+static void pairStart() {
+  if (!pairSrv) {
+    pairSrv = NimBLEDevice::createServer();
+    NimBLEService *svc = pairSrv->createService(PAIR_SVC);
+    NimBLECharacteristic *d = svc->createCharacteristic(PAIR_DATA, NIMBLE_PROPERTY::WRITE);
+    d->setCallbacks(new PairCb());
+    pairState = svc->createCharacteristic(PAIR_STATE, NIMBLE_PROPERTY::READ);
+    svc->start();
+  }
+  pairState->setValue("0");
+  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+  adv->addServiceUUID(PAIR_SVC);
+  adv->setName(("DPCoreS3-" + deviceId()).c_str());
+  adv->setScanResponse(true);
+  adv->start();
+  pairPhase = 1;
+  pairUntil = millis() + 120000;
+  evLog("pair: waiting for a Tab5 (2 min)");
+  requestRender();
+}
+static void pairAnswer(bool ok) {
+  if (pairPhase != 2) return;
+  String p;
+  {
+    Lock l;
+    p = pairPending;
+  }
+  if (ok) {
+    String f[7];
+    int pos = 0;
+    for (int k = 0; k < 7; k++) {
+      int n = p.indexOf('\n', pos);
+      if (n < 0) break;
+      f[k] = p.substring(pos, n);
+      pos = n + 1;
+    }
+    if (f[2].length() || f[4].length()) {
+      wifiSsid = f[2];
+      wifiPass = f[3];
+      wifiSsid2 = f[4];
+      wifiPass2 = f[5];
+      wifiPref = constrain((int)f[6].toInt(), 0, 3);
+      wifiOn = true;
+      saveWifi();
+      pairTab5 = f[1];
+      Preferences pr;
+      pr.begin("pair", false);
+      pr.putString("tab5", pairTab5);
+      pr.end();
+      pairState->setValue("1");
+      evLog("pair: Wi-Fi settings taken from " + pairTab5);
+      flash = "WI-FI FROM TAB5";
+      flashUntil = millis() + 4000;
+      wifiApplyAt = millis() + 4000;  // let the Tab5 read the answer first
+    } else {
+      pairState->setValue("2");
+    }
+  } else {
+    pairState->setValue("2");
+    evLog("pair: refused");
+  }
+  pairPhase = 0;
+  pairUntil = millis() + 4000;  // keep advertising a moment so the Tab5 can read the answer
+  requestRender();
+}
+static void pairLoop() {
+  if (pairPhase == 2 && millis() > pairUntil) pairAnswer(false);
+  if (pairPhase == 1 && millis() > pairUntil) {
+    evLog("pair: no Tab5 within 2 min");
+    pairStop();
+  }
+  if (pairPhase == 0 && pairUntil && millis() > pairUntil) {
+    pairUntil = 0;
+    NimBLEDevice::getAdvertising()->stop();
+  }
+}
+
 static void renderWifi() {
   drawListHeader("WI-FI", nullptr);
   drawHeaderButton(R_SD_BTN, "SD", C_OFF, C_TEXT);
@@ -2883,6 +3000,23 @@ static void renderWifi() {
   bool canOn = wifiAny();
   drawHeaderButton(R_WIFI_ONOFF, wifiOn ? "WIFI ON" : "WIFI OFF", wifiOn ? C_GREEN : C_OFF,
                    wifiOn ? C_BG : (canOn ? C_TEXT : C_SUB));
+  drawHeaderButton(R_WIFI_TAB5, pairPhase == 2 ? "OK?" : pairPhase == 1 ? "WAITING" : "TAB5",
+                   pairPhase == 2 ? C_AMBER : pairPhase == 1 ? C_BLUE : C_OFF, pairPhase ? C_BG : C_TEXT);
+  if (pairPhase) {  // what is going on, over the rows
+    canvas.fillRoundRect(6, 40, 308, 142, 8, C_CARD);
+    canvas.setFont(&fHdr.font);
+    canvas.setTextColor(C_TEXT);
+    canvas.setTextDatum(textdatum_t::middle_center);
+    if (pairPhase == 1) {
+      drawT(uiLang == 0 ? "Tab5 の「機器」で" : "On the Tab5's device screen", 160, 76);
+      drawT("DPCoreS3-" + deviceId(), 160, 108);
+      drawT(uiLang == 0 ? "をタップしてください" : "tap this CoreS3", 160, 140);
+    } else {
+      drawT(pairFrom, 160, 76);
+      drawT(uiLang == 0 ? "から Wi-Fi を受け取りますか？" : "sends its Wi-Fi. Take it?", 160, 108);
+      drawT(uiLang == 0 ? "OK? を押すと受け取ります" : "Tap OK? to take it", 160, 140);
+    }
+  }
 }
 
 static void renderSd();
@@ -3227,7 +3361,7 @@ static void toggle(bool ac) {
 //   any of them: &st=1..9 = registration number (default: the one on screen)
 static WebServer web(80);
 static bool webStarted = false, mdnsStarted = false;
-static uint32_t wifiApplyAt = 0;  // apply new settings a moment after answering the form
+
 static wl_status_t lastWifiStatus = WL_IDLE_STATUS;
 
 static int webSlot() {  // ?st=N, else the station on screen
@@ -3667,7 +3801,7 @@ static void handleApiCsv() {
   web.sendContent("");
 }
 static void handleApiUnits() {
-  String j = "{\"device\":\"cores3\",\"version\":" + jsonQ(FW_VER) + ",\"units\":[";
+  String j = "{\"device\":\"cores3\",\"id\":\"" + deviceId() + "\",\"version\":" + jsonQ(FW_VER) + ",\"units\":[";
   bool first = true;
   for (int i = 0; i < MAX_SLOTS; i++) {
     bool valid;
@@ -3880,7 +4014,9 @@ static void wifiLoop() {
       configTzTime("JST-9", "ntp.nict.jp", "pool.ntp.org");  // clock from the network (kept in the RTC)
       if (!mdnsStarted && MDNS.begin(MDNS_NAME)) {
         MDNS.addService("http", "tcp", 80);
-        MDNS.addServiceTxt("http", "tcp", "dp", "cores3");  // a Tab5 finds standalone CoreS3s by this
+        MDNS.addServiceTxt("http", "tcp", "dp", "cores3");
+        MDNS.addService("dpcores3", "tcp", 80);  // a Tab5 finds its CoreS3s by this and the id
+        MDNS.addServiceTxt("dpcores3", "tcp", "id", deviceId());
         mdnsStarted = true;
       }
     }
@@ -4024,6 +4160,11 @@ static void listTap(int x, int y) {
     if (R_DONE.hit(x, y)) {  // BACK
       sndTap();
       showPage(PAGE_REG);
+    } else if (R_WIFI_TAB5.hit(x, y)) {
+      sndTap();
+      if (pairPhase == 2) pairAnswer(true);
+      else if (pairPhase == 1) pairStop();
+      else pairStart();
     } else if (R_WIFI_SETUP.hit(x, y)) {
       sndTap();
       wifiSetup = !wifiSetup;
@@ -6200,6 +6341,9 @@ void setup() {
     uiLook = constrain((int)p.getUChar("look", 0), 0, 2);
     p.end();
     applyLook();
+    p.begin("pair", true);
+    pairTab5 = p.getString("tab5", "");
+    p.end();
   }
   loadWx();
   xTaskCreatePinnedToCore(wxTask, "weather", 8192, nullptr, 1, nullptr, 0);
@@ -6278,6 +6422,7 @@ void loop() {
   handleInput();
   bbMark(BB_MAIN, 2);
   wifiLoop();
+  pairLoop();
   logSendLoop();
   bbMark(BB_MAIN, 3);
   sdLoop();
