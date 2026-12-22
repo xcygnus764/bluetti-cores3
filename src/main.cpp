@@ -20,6 +20,7 @@
 // Protocol and BLE logic ported from nicpottier/bluetti-esp32-controller
 // (MIT License, Copyright (c) 2026 Nic Pottier).
 
+#include "mbedtls/base64.h"
 #include <M5Unified.h>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
@@ -2936,6 +2937,7 @@ static String pairTab5;   // the Tab5 this CoreS3 belongs to (saved; empty = on 
 static int pairNum = 0;   // child number from that Tab5 (bluetti<N>.local), 0 = none
 static String pairKey;    // 32 hex, shared with that Tab5
 static volatile bool linkUp = false;  // a Tab5 is connected
+static volatile bool linkViaUsb = false;  // the last link request came over USB: answer there
 static uint16_t linkConn = 0xFFFF;
 static String linkNonce;
 static uint32_t linkSeq = 0;
@@ -2980,11 +2982,13 @@ class LinkCb : public NimBLECharacteristicCallbacks {
     std::string v = c->getValue();
     if (!paired()) return;
     if (v == "HELLO") {
+      linkViaUsb = false;
       linkHello = true;  // the loop answers (random nonce, notify)
       return;
     }
     if (v.size() < 4 || v[0] != 'Q' || v[1] != ' ' || linkQWant) return;
     Lock l;
+    linkViaUsb = false;
     linkQ = String(v.c_str());
     linkQWant = true;
   }
@@ -3181,7 +3185,71 @@ static String apiCall(const String &path) {
   }
   return "unknown request";
 }
+// ---- the same link over a USB cable (Tab5 USB-A <-> this CoreS3's USB-C) ----
+// The CoreS3's own USB serial (the logs stay on UART0, so this port carries only
+// the link). Lines: the Tab5 asks "@DP?", the CoreS3 answers "@DPID <id> <paired>";
+// after that every link message goes as "@DP <base64>" lines, exactly what
+// Bluetooth would carry (HELLO / N / Q / R). Pairing itself stays on Bluetooth.
+static uint32_t usbRxAt = 0;              // last link line from the Tab5 over USB
+static String usbLine;
+static bool usbAlive() { return usbRxAt && millis() - usbRxAt < 10000; }
+static bool tab5Linked() { return linkUp || usbAlive(); }
+static void usbSend(const String &s) {
+  static unsigned char out[700];
+  for (int o = 0; o < (int)s.length(); o += 480) {
+    size_t n = 0;
+    int k = min(480, (int)s.length() - o);
+    out[0] = '@'; out[1] = 'D'; out[2] = 'P'; out[3] = ' ';
+    if (mbedtls_base64_encode(out + 4, sizeof(out) - 6, &n, (const unsigned char *)s.c_str() + o, k) != 0) return;
+    out[4 + n] = '\n';
+    USBSerial.write(out, 5 + n);  // one write per line: never split by another
+  }
+}
+static void usbLoop() {
+  int budget = 2048;
+  while (USBSerial.available() && budget-- > 0) {
+    int c = USBSerial.read();
+    if (c != '\n') {
+      if (c != '\r' && usbLine.length() < 1200) usbLine += (char)c;
+      continue;
+    }
+    String line = usbLine;
+    usbLine = "";
+    if (line == "@DP?") {
+      USBSerial.print("@DPID " + deviceId() + " " + String(paired() ? 1 : 0) + "\n");
+      continue;
+    }
+    if (!line.startsWith("@DP ") || !paired()) continue;
+    static unsigned char raw[900];
+    size_t n = 0;
+    if (mbedtls_base64_decode(raw, sizeof(raw) - 1, &n, (const unsigned char *)line.c_str() + 4, line.length() - 4) != 0) continue;
+    raw[n] = 0;
+    String v = (const char *)raw;
+    if (!usbRxAt) evLog("link: Tab5 on the USB cable");
+    usbRxAt = millis();
+    if (v == "HELLO") {
+      linkViaUsb = true;
+      linkHello = true;
+      requestRender();
+    } else if (v.length() >= 4 && v[0] == 'Q' && v[1] == ' ' && !linkQWant) {
+      Lock l;
+      linkViaUsb = true;
+      linkQ = v;
+      linkQWant = true;
+    }
+  }
+  if (usbRxAt && !usbAlive()) {  // the cable was pulled, or the Tab5 went back to Bluetooth
+    usbRxAt = 0;
+    linkViaUsb = false;
+    evLog("link: USB cable link ended");
+    requestRender();
+  }
+}
 static void linkNotify(const String &s) {
+  if (linkViaUsb) {
+    usbSend(s);
+    return;
+  }
   if (!linkUp || !linkRsp) return;
   int mtu = pairSrv ? pairSrv->getPeerMTU(linkConn) : 23;
   int chunk = constrain(mtu - 3, 20, 240);
@@ -3266,8 +3334,8 @@ static void renderWifi() {
   drawHeaderButton(R_WIFI_ONOFF, wifiOn ? "WIFI ON" : "WIFI OFF", wifiOn ? C_GREEN : C_OFF,
                    wifiOn ? C_BG : (canOn ? C_TEXT : C_SUB));
   drawHeaderButton(R_WIFI_TAB5, pairPhase == 2 ? "OK?" : pairPhase == 1 ? "WAITING" : "TAB5",
-                   pairPhase == 2 ? C_AMBER : pairPhase == 1 ? C_BLUE : linkUp ? C_GREEN : C_OFF,
-                   pairPhase || linkUp ? C_BG : C_TEXT);
+                   pairPhase == 2 ? C_AMBER : pairPhase == 1 ? C_BLUE : tab5Linked() ? C_GREEN : C_OFF,
+                   pairPhase || tab5Linked() ? C_BG : C_TEXT);
   if (pairPhase) {  // what is going on, over the rows
     canvas.fillRoundRect(6, 40, 308, 142, 8, C_CARD);
     canvas.setFont(&fHdr.font);
@@ -3465,7 +3533,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-23b"
+#define FW_VER "2026-12-23c"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -3835,7 +3903,7 @@ static void handleRoot() {
     web.send(302, "text/plain", "");
     return;
   }
-  if (linkUp) {  // a Tab5 looks after this CoreS3 now: its page is the one to use
+  if (tab5Linked()) {  // a Tab5 looks after this CoreS3 now: its page is the one to use
     web.send(200, "text/html",
              String(PAGE_HEAD) +
                  "<h2>Tab5 で操作します</h2><p>この CoreS3 は Tab5 とつながっています。号機の操作は Tab5 のページで行います。</p>"
@@ -6797,6 +6865,9 @@ void setup() {
   auto cfg = M5.config();
   cfg.serial_baudrate = 115200;
   M5.begin(cfg);
+  USBSerial.setRxBufferSize(2048);
+  USBSerial.setTxBufferSize(4096);  // a link answer goes out whole
+  USBSerial.begin();                // the Tab5 link over the USB cable (logs stay on UART0)
   Serial.println(FW_VERSION);
   {
     static const char *why[] = {"unknown", "power on", "reset pin", "software", "crash", "int watchdog",
@@ -6993,6 +7064,7 @@ void loop() {
   handleInput();
   bbMark(BB_MAIN, 2);
   wifiLoop();
+  usbLoop();
   pairLoop();
   logSendLoop();
   bbMark(BB_MAIN, 3);
