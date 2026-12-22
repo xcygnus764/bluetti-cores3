@@ -118,7 +118,8 @@ struct Status {
   // BLUETTI Charger 1 / 2 (DC chargers), registers 15500-15631 as on the Tab5
   int cgKind = 0;      // 0 = a power station, 1 / 2 = Charger 1 / 2
   int cgSolarW = 0, cgSolarDV = 0, cgOutW = 0, cgOutDV = 0, cgOutCA = 0, cgAltW = 0, cgAltDV = 0;
-  int cgBatW = 0, cgBatDV = 0, cgSetDV = 0, cgSetW = 0, cgTopUpW = 0, cgRev = -1;
+  int cgBatW = 0, cgBatDV = 0, cgSetDV = 0, cgSetW = 0, cgTopUpW = 0, cgRev = -1, cgRevMode = 0;
+  int cgDplus = -1;    // Charger 2: R15514 bit 5 = D+ seen (engine running), masapp 2026-12-22
   int cgState = 0, cgFault = 0, cgBatType = 0, cgCarDV = 0, cgR511 = 0, cgR512 = 0, cgR513 = 0;
   int cgPortDV[6] = {}, cgPortW[6] = {};
   int cgEnIn = 0, cgEnOut = 0;  // Charger 1 totals, 0.1 kWh
@@ -545,6 +546,7 @@ struct Link {
   int charger = 0;           // 1 / 2 = BLUETTI Charger 1 / 2 (by name, or by the model it reports)
   // why it is not connected, for the REGISTERED page: counts since boot
   uint16_t nConn = 0, nRead = 0, nHs = 0, nLost = 0, nFail = 0, nKey = 0;
+  int failStreak = 0;  // failed connects in a row: 4+ shows "BUSY?" (another device such as Display1 holds it)
   int lastLost = 0, lastFail = 0;  // NimBLE codes (520 = link lost, 531 = the unit ended it)
   Status status;
   const char *conn = "SEARCHING";
@@ -876,7 +878,7 @@ static bool cgWordState(uint16_t w, int &on, int &silent) {  // 15600: 2-bit swi
 }
 static void pollCharger(Link &L) {
   Bytes a, s2, c, rv, mn;
-  int t = cg1Type;
+  int t = 0;  // Charger 1 readings fixed to A, as on the Tab5 (masapp confirmed A)
   bool okA, okS = false, okC = false, okR = false, okM = false;
   Bytes p1, en;
   bool okP = false, okE = false;
@@ -889,6 +891,8 @@ static void pollCharger(Link &L) {
     okS = okA && readRegisters(L, 15584, 1, s2);
     okR = okA && readRegisters(L, 15620, 12, rv);
   }
+  Bytes dps;
+  bool okDp = L.charger == 2 && okA && readRegisters(L, 15514, 1, dps);
   okC = okA && readRegisters(L, 15600, 4, c);
   okM = okA && !L.status.model.length() && readRegisters(L, 15500, 6, mn);
   if (okA) {
@@ -960,8 +964,10 @@ static void pollCharger(Link &L) {
         uint16_t w = u16(rv, 15620, 15626);
         int mode = w >> 8, sw = w & 3;
         v.cgRev = ((mode == 1 || mode == 2 || mode == 4) && (sw == 1 || sw == 2)) ? (sw == 1) : -1;
+        v.cgRevMode = v.cgRev >= 0 ? mode : 0;
         v.cgTopUpW = u16(rv, 15620, 15631);
       }
+      v.cgDplus = okDp ? ((u16(dps, 15514, 15514) & 0x20) ? 1 : 0) : -1;
     }
     // shared fields (Siri, the web page): what goes into the station counts as charging
     v.dcIn = v.cgSolarW + (v.cgAltW > 0 ? v.cgAltW : 0);
@@ -1138,6 +1144,12 @@ static void poll(Link &L) {
       st.chgState = u16(a, 100, 103);
       st.minFull = u16(a, 100, 104);
       st.minEmpty = u16(a, 100, 105);
+      if (st.model.startsWith("AC2A")) {  // as on the Tab5 (masapp): R101 in 0.01 A, R104/R105 in 0.1 h
+        int c = st.packI;
+        st.packI = c >= 0 ? (c + 5) / 10 : -((-c + 5) / 10);
+        if (st.minFull > 0 && st.minFull < 65535) st.minFull = min(st.minFull * 6, 65534);
+        if (st.minEmpty > 0 && st.minEmpty < 65535) st.minEmpty = min(st.minEmpty * 6, 65534);
+      }
       if (okD) {
         st.packSoc = u16(d, 6005, 6005);
         // 6007 = temperature raw; value - 41 = C (AORA300). Some models (AORA10)
@@ -1347,18 +1359,20 @@ static void drainAdverts() {
 // Connect link L to its station (scan must be stopped).
 static bool doConnect(Link &L) {
   Serial.printf("[ble] connecting to No.%d %s (%s)\n", (int)(&L - links) + 1, L.dev.name.c_str(), L.dev.addr.c_str());
-  setConn(L, "CONNECTING");
+  setConn(L, L.failStreak >= 4 ? "BUSY?" : "CONNECTING");
   if (!L.client) {
     L.client = NimBLEDevice::createClient();
     L.client->setConnectTimeout(5);
   }
   if (!L.client->connect(NimBLEAddress(L.dev.addr.c_str(), L.dev.type))) {
     L.nFail++;
+    L.failStreak++;
     L.lastFail = L.client->getLastError();
     Serial.printf("[ble] connect failed (%d)\n", L.lastFail);
     return false;
   }
   L.nConn++;
+  L.failStreak = 0;
   L.v1 = isV1Layout(L.dev.name);
   L.charger = chargerKind(L.dev.name);
   NimBLERemoteService *svc = L.client->getService(SVC_UUID);
@@ -1399,7 +1413,8 @@ static bool doConnect(Link &L) {
 struct Cmd {
   // OpenList / CloseList: the station list screen opened / closed.
   // Toggle: write an output on one station.
-  enum Kind : uint8_t { OpenList, CloseList, Toggle, Dump } kind;
+  // CgSet: a Charger 2 setting (reg = which, target = value), see doCgSet.
+  enum Kind : uint8_t { OpenList, CloseList, Toggle, Dump, CgSet } kind;
   int16_t slot, reg, target, was;
 };
 
@@ -1462,6 +1477,67 @@ static void doToggle(Link &L, uint16_t reg, int target, int was) {
   requestRender();
   // read back quickly, then keep reading every second for a while so the
   // switch state and the watts settle on screen without waiting 5 s
+  L.fastUntil = millis() + FAST_POLL_WINDOW_MS;
+  L.nextPoll = millis() + FIRST_REREAD_MS;
+}
+
+
+// ---- Charger 2 settings, as on the Tab5 ----
+// which: 0 charging voltage (0.1 V, R15603), 1 charging power (W, R15620),
+// 2 reverse charging on/off, 3 reverse mode (1 trickle, 2 pulse, 4 top-up)
+// (both R15626), 4 top-up power (W, R15631). The same ranges as the BLUETTI
+// app; the current word is read first and never written over when it is not
+// understood; 10 s between changes, as the app asks; read back afterwards.
+static const int CG2_V_MIN = 120, CG2_V_MAX = 560, CG2_W_MIN = 1, CG2_W_MAX = 1200, CG2_TOP_MIN = 100, CG2_TOP_MAX = 800;
+static uint32_t cgSetAt[MAX_SLOTS];
+static String cgSetMsg;  // the last result, shown on /charger
+static bool cgSetValid(int which, int val) {
+  switch (which) {
+    case 0: return val >= CG2_V_MIN && val <= CG2_V_MAX;
+    case 1: return val >= CG2_W_MIN && val <= CG2_W_MAX;
+    case 2: return val == 0 || val == 1;
+    case 3: return val == 1 || val == 2 || val == 4;
+    case 4: return val >= CG2_TOP_MIN && val <= CG2_TOP_MAX;
+  }
+  return false;
+}
+static void doCgSet(Link &L, int which, int val) {
+  int i = &L - links;
+  auto done = [&](const String &m) {
+    Serial.printf("[charger2 No.%d] %s\n", i + 1, m.c_str());
+    Lock l;
+    cgSetMsg = m;
+  };
+  if (L.st != Link::Live || L.charger != 2) return done("not connected");
+  if (!cgSetValid(which, val)) return done("out of range - not sent");
+  if (cgSetAt[i] && millis() - cgSetAt[i] < 10000) return done("less than 10 s after the last change - not sent");
+  Bytes w;
+  if (which == 2 || which == 3) {
+    if (!readRegisters(L, 15626, 1, w)) return done("R15626 unreadable - not sent");
+    uint16_t old = u16(w, 15626, 15626);
+    int mode = old >> 8, sw = old & 3;
+    if (!((mode == 1 || mode == 2 || mode == 4) && (sw == 1 || sw == 2)))
+      return done("R15626 reads " + String(old, HEX) + " (unknown) - not sent");
+    if (which == 2) sw = val ? 1 : 2;
+    else mode = val;
+    uint16_t nw = (uint16_t)((mode << 8) | (old & 0x00FC) | sw);
+    writeRegister(L, 15626, nw);
+    cgSetAt[i] = millis();
+    Bytes b;
+    String back = readRegisters(L, 15626, 1, b) ? String(u16(b, 15626, 15626), HEX) : String("?");
+    done("R15626 " + String(old, HEX) + " -> " + String(nw, HEX) + ", reads back " + back);
+  } else {
+    uint16_t r = which == 0 ? 15603 : which == 1 ? 15620 : 15631;
+    if (!readRegisters(L, r, 1, w)) return done("R" + String(r) + " unreadable - not sent");
+    uint16_t old = u16(w, r, r);
+    bool sane = r == 15603 ? (old >= 100 && old <= 700) : old <= 3000;
+    if (!sane) return done("R" + String(r) + " reads " + String(old) + " (unexpected) - not sent");
+    writeRegister(L, r, val);
+    cgSetAt[i] = millis();
+    Bytes b;
+    String back = readRegisters(L, r, 1, b) ? String(u16(b, r, r)) : String("?");
+    done("R" + String(r) + " " + String(old) + " -> " + String(val) + ", reads back " + back);
+  }
   L.fastUntil = millis() + FAST_POLL_WINDOW_MS;
   L.nextPoll = millis() + FIRST_REREAD_MS;
 }
@@ -1551,6 +1627,9 @@ static void handleCmd(const Cmd &c) {
       break;
     case Cmd::Dump:
       if (c.slot >= 0 && c.slot < MAX_SLOTS) doDump(links[c.slot], c.slot + 1);
+      break;
+    case Cmd::CgSet:
+      if (c.slot >= 0 && c.slot < MAX_SLOTS) doCgSet(links[c.slot], c.reg, c.target);
       break;
   }
 }
@@ -2269,21 +2348,26 @@ static void renderCharger() {
   canvas.setFont(&fLbl.font);
   canvas.setTextColor(C_SUB);
   canvas.setTextDatum(textdatum_t::top_right);
-  canvas.drawString("TO STATION " + dv(v.cgOutDV), 312, 46);
+  canvas.drawString(String(v.cgKind == 2 ? "PPS " : "TO STATION ") + dv(v.cgOutDV), 312, 46);
   canvas.setFont(&fHdr.font);
   canvas.setTextColor(C_TEXT);
   if (v.cgKind == 2) {
-    canvas.drawString(v.soc >= 0 ? "STATION " + String(v.soc) + "%" : String("NO STATION"), 312, 66);
-    drawInfoCard(COL_L, "SOLAR", String(v.cgSolarW) + "W", "CAR", sw(v.cgAltW));
-    drawInfoCard(COL_R, "BATT PORT", sw(v.cgBatW), "SET", v.cgSetDV ? dv(v.cgSetDV) : String("-"));
+    // as on the Tab5: the % is the BLUETTI battery's, the output is the PPS (CHG port);
+    // the car side as volts (the D+ / alternator level) with D+ ON / OFF
+    String top = v.soc >= 0 ? "BATT " + String(v.soc) + "%" : String("NO BATTERY");
+    if (v.cgDplus >= 0) top = String(v.cgDplus ? "D+ON  " : "D+OFF  ") + top;
+    canvas.setTextColor(v.cgDplus == 1 ? C_GREEN : C_TEXT);
+    canvas.drawString(top, 312, 66);
+    drawInfoCard(COL_L, "SOLAR", String(v.cgSolarW) + "W", "CAR", dv(v.cgAltDV));
+    drawInfoCard(COL_R, "CAR", String(abs(v.cgAltW)) + "W", "BATT PORT", sw(v.cgBatW));
   } else {
     bool fault = v.cgFault != 0, work = v.cgState & 1;
-    canvas.setTextColor(fault ? C_RED : work ? C_GREEN : C_SUB);
-    canvas.drawString(fault ? "FAULT" : work ? "WORKING" : "STANDBY", 312, 66);
-    String bt = v.cgBatType == 1 ? "12V" : v.cgBatType == 2 ? "24V" : "-";
-    drawInfoCard(COL_L, "CAR", String(v.cgAltW) + "W", "CAR BATT", dv(v.cgCarDV) + " " + bt);
-    drawInfoCard(COL_R, "TOTAL IN", String(v.cgEnIn / 10) + "." + String(v.cgEnIn % 10) + "kWh", "TOTAL OUT",
-                 String(v.cgEnOut / 10) + "." + String(v.cgEnOut % 10) + "kWh");
+    canvas.setTextColor(fault ? C_RED : (work || v.cgOutW > 5) ? C_GREEN : C_SUB);
+    canvas.drawString(fault ? "FAULT" : (work || v.cgOutW > 5) ? "WORKING" : "STANDBY", 312, 66);
+    // as on the Tab5: car battery volts, output volts and amps (no totals)
+    String bt = v.cgBatType == 1 ? " 12V" : v.cgBatType == 2 ? " 24V" : "";
+    drawInfoCard(COL_L, "CAR BATT", dv(v.cgCarDV), "TYPE", bt.length() ? bt.substring(1) : String("-"));
+    drawInfoCard(COL_R, "OUT V", dv(v.cgOutDV), "OUT A", String(v.cgR512 / 10) + "." + String(abs(v.cgR512) % 10) + "A");
   }
   curHasLed = curHasPack = false;
   curRAC = R_AC;
@@ -2291,7 +2375,7 @@ static void renderCharger() {
   curTAC = T_AC;
   curTDC = T_DC;
   curRLED = curTLED = {0, 0, 0, 0};
-  drawSwitch(curRAC, v.cgKind == 1 ? "OUTPUT" : "POWER", v.acOn, A() && A()->busyAC);
+  drawSwitch(curRAC, v.cgKind == 1 ? "OUTPUT" : "SYSTEM", v.acOn, A() && A()->busyAC);
   drawSwitch(curRDC, "SILENT", v.dcOn, A() && A()->busyDC);
 }
 
@@ -4207,18 +4291,33 @@ static void handleUpdate() {
 
 // ---- Charger page: live values and, for Charger 1, the A / B reading choices ----
 static void handleCharger() {
-  if (web.hasArg("t")) {  // flip one reading choice
-    int bit = web.arg("t").toInt();
-    if (bit >= 0 && bit <= 2) {
-      cg1Type ^= 1 << bit;
-      prefs.begin("bluetti", false);
-      prefs.putUChar("cg1t", (uint8_t)cg1Type);
-      prefs.end();
-      sdSettingsDirty = true;  // SD backup follows
+  // a Charger 2 setting from the form: /charger?u=<slot>&w=<which>&v=<value>
+  if (web.hasArg("u") && web.hasArg("w") && web.hasArg("v")) {
+    int u = web.arg("u").toInt(), w = web.arg("w").toInt();
+    float fv = web.arg("v").toFloat();
+    int v = w == 0 ? (int)lroundf(fv * 10) : (int)lroundf(fv);  // voltage typed in V, sent in 0.1 V
+    if (u >= 0 && u < MAX_SLOTS && cgSetValid(w, v)) {
+      {
+        Lock l;
+        cgSetMsg = "sending...";
+      }
+      send(Cmd::CgSet, u, w, v);
+    } else {
+      Lock l;
+      cgSetMsg = "out of range - not sent";
     }
+    web.sendHeader("Location", "/charger");
+    web.send(303);
+    return;
   }
   String h = PAGE_HEAD;
   h += "<h2>Charger</h2>";
+  String msg;
+  {
+    Lock l;
+    msg = cgSetMsg;
+  }
+  if (msg.length()) h += "<p class=s>前回の設定：" + htmlEsc(msg) + "</p>";
   bool any = false;
   for (int i = 0; i < MAX_SLOTS; i++) {
     Status v;
@@ -4228,30 +4327,36 @@ static void handleCharger() {
       v = links[i].status;
     }
     any = true;
+    String n = String(i);
     h += "<h3>" + String(i + 1) + "号機 " + htmlEsc(deviceLabel(slots[i])) + "</h3>";
     if (v.cgKind == 2 || links[i].charger == 2) {
-      h += "<p>ソーラー " + String(v.cgSolarW) + " W ／ 車 " + String(v.cgAltW) + " W ／ ポータブル電源へ " +
-           String(v.cgOutW) + " W ／ 電池ポート " + String(v.cgBatW) + " W</p>";
+      h += "<p>ソーラー " + String(v.cgSolarW) + " W ／ 車のバッテリー " + String(abs(v.cgAltW)) + " W " +
+           String(v.cgAltDV / 10.0f, 1) + " V" + (v.cgDplus == 1 ? "（D+ ON）" : v.cgDplus == 0 ? "（D+ OFF）" : "") +
+           " ／ PPS（CHGポート）" + String(v.cgOutW) + " W ／ BLUETTI電池 " + String(v.cgBatW) + " W</p>";
+      auto form = [&](int w, const char *label, const String &now, const char *range, const char *step) {
+        return String("<form method=get action=/charger><input type=hidden name=u value=") + n +
+               "><input type=hidden name=w value=" + String(w) + ">" + label + "（今 " + now + "、" + range +
+               "）<input name=v type=number step=" + step + " required><input type=submit value='送る'></form>";
+      };
+      h += "<p class=s>アプリと同じ範囲です。送ったあと読み返して確かめます。次の変更まで 10 秒あけてください。</p>";
+      h += form(0, "充電電圧 V", String(v.cgSetDV / 10.0f, 1) + " V", "12.0〜56.0", "0.1");
+      h += form(1, "最大 W（蓄電システム入力パワー）", String(v.cgSetW) + " W", "1〜1200", "1");
+      if (v.cgRev >= 0) {
+        const char *mn = v.cgRevMode == 1 ? "トリクル" : v.cgRevMode == 2 ? "パルス" : v.cgRevMode == 4 ? "充電補填" : "?";
+        h += "<p>逆充電（号機 → 車のバッテリー、12.6V で自動停止）：<b>" + String(v.cgRev ? "オン" : "オフ") + "</b> ・ モード " + mn +
+             "<br><a href='/charger?u=" + n + "&w=2&v=1'>オン</a> ・ <a href='/charger?u=" + n +
+             "&w=2&v=0'>オフ</a> ／ モード：<a href='/charger?u=" + n + "&w=3&v=1'>トリクル</a> ・ <a href='/charger?u=" + n +
+             "&w=3&v=2'>パルス</a> ・ <a href='/charger?u=" + n + "&w=3&v=4'>充電補填</a></p>";
+        h += form(4, "充電補填の電力 W", String(v.cgTopUpW) + " W", "100〜800", "1");
+        h += "<p class=s>パルスの周波数（50/60Hz）は BLUETTI アプリで変えてください。</p>";
+      }
       h += "<p class=s>生の値（DC1〜DC6：電圧 0.1V・電力 W）：";
       for (int k = 0; k < 6; k++) h += " DC" + String(k + 1) + " " + String(v.cgPortDV[k]) + "/" + String(v.cgPortW[k]);
-      h += "<br>DC HUB をお使いの方：HUB から何も使っていないときと使っているときで、DC5 / DC6 のどちらが動くか教えてください。</p>";
+      h += "</p>";
     } else {
-      int t = cg1Type, car = (t & 4) ? 2 : 0, st = (t & 4) ? 1 : 2;
-      auto row = [&](int bit, const char *name, const String &a, const String &b) {
-        bool isB = t & (1 << bit);
-        return String("<tr><td>") + name + "</td><td" + (isB ? "" : " style='color:#4ade80'") + ">A: " + a +
-               "</td><td" + (isB ? " style='color:#4ade80'" : "") + ">B: " + b + "</td><td><a href='/charger?t=" +
-               String(bit) + "'>切替</a></td></tr>";
-      };
-      uint32_t inA = ((uint32_t)v.cgEnRaw[1] << 16) | v.cgEnRaw[0], inB = ((uint32_t)v.cgEnRaw[0] << 16) | v.cgEnRaw[1];
-      h += "<p class=s>BLUETTI アプリの数値に近い方を緑にしてください（「切替」で A ⇔ B）。</p><table>";
-      h += row(0, "ポータブル電源への電力", String(v.cgR513) + " W", String(abs(v.cgPortW[(t & 4) ? 1 : 2])) + " W");
-      h += row(1, "累計入力", String(inA / 10.0f, 1) + " kWh", String(inB / 10.0f, 1) + " kWh");
-      h += row(2, "車側 ／ 電源側の電力", String(abs(v.cgPortW[0])) + " W ／ " + String(abs(v.cgPortW[2])) + " W",
-               String(abs(v.cgPortW[2])) + " W ／ " + String(abs(v.cgPortW[1])) + " W");
-      h += "</table><p class=s>今の選び方：" + String((t & 1) ? "B" : "A") + " " + String((t & 2) ? "B" : "A") + " " +
-           String((t & 4) ? "B" : "A") + "（車 DC" + String(car + 1) + "・電源側 DC" + String(st + 1) + "）</p>";
-      h += "<p class=s>生の値：15510〜 車 " + String(v.cgCarDV) + " ／ 15511 " + String(v.cgR511) + " ／ 15512 " +
+      h += "<p>車のバッテリー " + String(v.cgCarDV / 10.0f, 1) + " V ／ 号機へ " + String(v.cgOutW) + " W " +
+           String(v.cgOutDV / 10.0f, 1) + " V</p>";
+      h += "<p class=s>生の値：15510 車 " + String(v.cgCarDV) + " ／ 15511 " + String(v.cgR511) + " ／ 15512 " +
            String(v.cgR512) + " ／ 15513 " + String(v.cgR513) + " ／ 状態 " + String(v.cgState) + " ／ 故障 " +
            String(v.cgFault) + "</p>";
     }
