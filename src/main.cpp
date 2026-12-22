@@ -1870,11 +1870,15 @@ static int uiLang = 0;  // 0 Japanese, 1 English (saved, /settings)
 // Touch sensitivity, as on the Tab5: a touch counts once held this long (0 / 60 / 120 ms)
 static int touchHold = 0;
 static const int TOUCH_HOLD_MS[3] = {0, 60, 120};
+// Touch position adjustment (Wi-Fi page > TOUCH): added to every touch point.
+// Measured by tapping three crosses; a panel that reads a little low or a
+// habit of pressing below the target is taken out this way. Saved ("ui" tdx/tdy).
+static int touchDx = 0, touchDy = 0;
 static const char *const JA[][2] = {
     {"CONNECTED", "接続中"}, {"CONNECTING", "接続中…"}, {"CONNECTING...", "接続中…"}, {"SEARCHING", "検索中"},
     {"RECONNECTING", "再接続中"}, {"READ ERROR", "読み取りエラー"}, {"NOT CONNECTED", "未接続"}, {"BUSY?", "使用中?"},
     {"PAIRING", "ペアリング中"}, {"OFF", "オフ"}, {"ON", "オン"}, {"BACK", "戻る"}, {"DONE", "完了"},
-    {"REGISTERED", "登録"}, {"EMPTY  (tap to add)", "空き（タップで追加）"}, {"+ ADD", "+ 追加"}, {"DEL", "削除"}, {"NEARBY", "近くの号機"}, {"WIFI ON", "オン"}, {"WIFI OFF", "オフ"},
+    {"REGISTERED", "登録"}, {"EMPTY  (tap to add)", "空き（タップで追加）"}, {"+ ADD", "+ 追加"}, {"DEL", "削除"}, {"TOUCH", "タッチ"}, {"RESET", "リセット"}, {"NEARBY", "近くの号機"}, {"WIFI ON", "オン"}, {"WIFI OFF", "オフ"},
     {"SETUP", "設定"}, {"STOP SETUP", "設定終了"}, {"SETUP MODE", "設定モード"}, {"STATUS", "状態"},
     {"NETWORK", "Wi-Fi名"}, {"ADDRESS", "IP"}, {"NAME", "URL"}, {"JOIN", "接続先"},
     {"PASSWORD", "パスワード"}, {"OPEN", "開く"}, {"NOT SET", "未設定"}, {"SD CARD", "SDカード"},
@@ -2052,8 +2056,8 @@ class TouchInput {
     if (!raw) rawSince_ = 0;
     bool pressed = raw && (hold == 0 || down_ || millis() - rawSince_ >= (uint32_t)hold);
     if (pressed || (hold == 0 && d.wasClicked())) {
-      x_ = d.x;
-      y_ = d.y;
+      x_ = constrain(d.x + touchDx, 0, 319);
+      y_ = constrain(d.y + touchDy, 0, 239);
     }
     // A very short tap can start and end between two updates (e.g. while the
     // screen is being drawn): we only see it as "clicked". Count it as a tap
@@ -2983,6 +2987,7 @@ static void renderWifi() {
   drawListHeader("WI-FI", nullptr);
   drawHeaderButton(R_SD_BTN, "SD", C_OFF, C_TEXT);
   drawHeaderButton(R_DONE, "BACK", C_OFF, C_TEXT);
+  drawHeaderButton(R_TOUCH_BTN, "TOUCH", C_OFF, C_TEXT);
   drawListFlash();
   canvas.fillRoundRect(6, 40, 308, 142, 8, C_CARD);
   struct Row { const char *k; String v; };
@@ -3032,6 +3037,83 @@ static void renderWifi() {
   }
 }
 
+// ---- touch position adjustment (Wi-Fi page > TOUCH) ----
+static const Rect R_TOUCH_BTN = {84, 4, 76, 28};
+static int calStep = 0;  // 0 off, 1..3 cross being shown, 4 done
+static int calSumX = 0, calSumY = 0;
+static const int CAL_PTS[3][2] = {{60, 90}, {260, 90}, {160, 190}};
+static void saveTouchAdj() {
+  Preferences p;
+  p.begin("ui", false);
+  p.putShort("tdx", (int16_t)touchDx);
+  p.putShort("tdy", (int16_t)touchDy);
+  p.end();
+}
+static void renderCal() {
+  drawListHeader("TOUCH", nullptr);
+  drawHeaderButton(R_SD_BTN, "RESET", C_OFF, C_TEXT);
+  drawHeaderButton(R_DONE, "BACK", C_OFF, C_TEXT);
+  canvas.setFont(&fHdr.font);
+  canvas.setTextDatum(textdatum_t::middle_center);
+  char b[40];
+  snprintf(b, sizeof b, "X %+d  Y %+d", touchDx, touchDy);
+  if (calStep >= 1 && calStep <= 3) {
+    canvas.setTextColor(C_SUB);
+    drawT(uiLang == 0 ? "十字の真ん中をタップ" : "Tap the centre of the cross", 160, 52);
+    int cx = CAL_PTS[calStep - 1][0], cy = CAL_PTS[calStep - 1][1];
+    canvas.drawFastHLine(cx - 18, cy, 37, C_AMBER);
+    canvas.drawFastVLine(cx, cy - 18, 37, C_AMBER);
+    canvas.drawCircle(cx, cy, 6, C_AMBER);
+    canvas.setTextColor(C_SUB);
+    snprintf(b, sizeof b, "%d / 3", calStep);
+    drawT(b, 160, 228);
+  } else {
+    canvas.setTextColor(C_GREEN);
+    drawT(uiLang == 0 ? "位置を合わせました" : "Touch adjusted", 160, 100);
+    canvas.setTextColor(C_TEXT);
+    drawT(b, 160, 136);
+    canvas.setTextColor(C_SUB);
+    drawT(uiLang == 0 ? "画面をタップでもう一度" : "Tap the screen to measure again", 160, 180);
+  }
+}
+// x, y: the adjusted point; the raw one is found by taking the current adjustment off
+static void calTap(int x, int y) {
+  if (R_DONE.hit(x, y)) {
+    sndTap();
+    calStep = 0;
+    requestRender();
+    return;
+  }
+  if (R_SD_BTN.hit(x, y)) {
+    sndTap();
+    touchDx = touchDy = 0;
+    saveTouchAdj();
+    evLog("touch adjustment reset");
+    calStep = 1;
+    calSumX = calSumY = 0;
+    requestRender();
+    return;
+  }
+  if (y < 36) return;
+  sndTap();
+  if (calStep >= 4) {
+    calStep = 1;
+    calSumX = calSumY = 0;
+    requestRender();
+    return;
+  }
+  int rx = x - touchDx, ry = y - touchDy;
+  calSumX += CAL_PTS[calStep - 1][0] - rx;
+  calSumY += CAL_PTS[calStep - 1][1] - ry;
+  if (++calStep == 4) {
+    touchDx = constrain(calSumX / 3, -40, 40);
+    touchDy = constrain(calSumY / 3, -40, 40);
+    saveTouchAdj();
+    evLog("touch adjusted: x " + String(touchDx) + " y " + String(touchDy));
+  }
+  requestRender();
+}
+
 static void renderSd();
 static void sdPageTap(int x, int y);
 static void sdUpdateSpace();
@@ -3041,6 +3123,7 @@ static bool sdOk = false;  // microSD card mounted
 static void renderList() {
   Lock l;
   if (listPage == PAGE_SD) renderSd();
+  else if (listPage == PAGE_WIFI && calStep) renderCal();
   else if (listPage == PAGE_WIFI) renderWifi();
   else if (listPage == PAGE_NEAR) renderNearby();
   else renderRegistered();
@@ -3134,7 +3217,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-22c"
+#define FW_VER "2026-12-22d"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -4148,6 +4231,7 @@ static void openList() {
 // Station list: a tap (release without dragging) at x, y.
 static void showPage(ListPage pg) {
   listPage = pg;
+  calStep = 0;
   listScroll = 0;
   delConfirm = -1;
   flash = nullptr;
@@ -4162,7 +4246,18 @@ static void listTap(int x, int y) {
     sdPageTap(x, y);
     return;
   }
+  if (listPage == PAGE_WIFI && calStep) {
+    calTap(x, y);
+    return;
+  }
   if (listPage == PAGE_WIFI) {
+    if (R_TOUCH_BTN.hit(x, y)) {
+      sndTap();
+      calStep = 1;
+      calSumX = calSumY = 0;
+      requestRender();
+      return;
+    }
     if (R_SD_BTN.hit(x, y)) {
       sndTap();
       if (!sdOk) sdMount(false);  // a card put in since boot
@@ -6352,6 +6447,8 @@ void setup() {
     p.begin("ui", true);
     uiLang = p.getUChar("lang", 0) ? 1 : 0;
     touchHold = constrain((int)p.getUChar("touch", 0), 0, 2);
+    touchDx = constrain((int)p.getShort("tdx", 0), -40, 40);
+    touchDy = constrain((int)p.getShort("tdy", 0), -40, 40);
     uiLook = constrain((int)p.getUChar("look", 0), 0, 2);
     p.end();
     applyLook();
