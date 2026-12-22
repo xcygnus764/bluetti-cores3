@@ -39,6 +39,15 @@
 
 #include "bluetti_crypto.h"
 #include "bluetti_ota.h"
+#include "cores3_zip.h"
+#include <esp_http_client.h>
+#include <esp_crt_bundle.h>
+#if __has_include("secret_webhook.h")
+#include "secret_webhook.h"  // #define LOGSEND_WEBHOOK "https://discord.com/api/webhooks/..." (not in git)
+#endif
+#ifndef LOGSEND_WEBHOOK
+#define LOGSEND_WEBHOOK ""
+#endif
 
 // The build must match MAX_SLOTS (platformio.ini build_flags). Without these
 // a build with an old platformio.ini registers 9 but connects only 4 or 5.
@@ -297,7 +306,9 @@ static bool wifiAny() { return wifiSsid.length() || wifiSsid2.length(); }
 // ---- operation history (EVENTS.TXT on the SD card), as on the Tab5 ----
 // Lines are kept in memory and written by the main loop (sdLoop).
 static std::vector<String> evPending;
-static const char *SD_EVENTS = "/EVENTS.TXT", *SD_EVENTS_OLD = "/EVENTS.OLD";
+static const char *SD_EVENTS = "/bluetti/logs/events.txt", *SD_EVENTS_OLD = "/bluetti/logs/events.old";
+static const char *SD_ENERGY = "/bluetti/energy.txt";
+static const char *SD_LOGDIR = "/bluetti/log";
 static String clockText(const char *fmt);
 static void evLog(const String &line) {
   String t = clockText("%Y-%m-%d %H:%M:%S") + " " + line;
@@ -305,6 +316,28 @@ static void evLog(const String &line) {
   Lock l;
   if (evPending.size() < 64) evPending.push_back(t);
 }
+// ---- black box, as on the Tab5: what each part was doing, kept in RTC memory
+// over every restart except a power cut, written to EVENTS after an abnormal one.
+enum { BB_MAIN = 0, BB_BLE, BB_WEB, BB_SD, BB_SLOTS };
+struct BbSlot { uint32_t ms; uint16_t code, arg; };
+struct BlackBox { uint32_t magic, now; BbSlot s[BB_SLOTS]; };
+RTC_NOINIT_ATTR static BlackBox g_bb;
+static const uint32_t BB_MAGIC = 0xB1ACB0C5;
+static inline void bbMark(int slot, uint16_t code, uint16_t arg = 0) {
+  uint32_t ms = millis();
+  g_bb.s[slot] = {ms, code, arg};
+  if ((int32_t)(ms - g_bb.now) > 0) g_bb.now = ms;
+}
+// codes - main: 1 input, 2 wifi/web, 3 sd, 4 render, 5 idle; ble: unit*10 + 1 send, 2 wait, 3 ok, 4 no reply,
+// 5 connect; web: 1 request; sd: 1 write
+static String bbName(int slot, int code) {
+  static const char *m[] = {"?", "input", "wifi/web", "sd", "render", "idle"};
+  static const char *b[] = {"?", "send", "wait reply", "reply ok", "no reply", "connect"};
+  if (slot == BB_MAIN) return code < 6 ? m[code] : "?";
+  if (slot == BB_BLE) return (code >= 10 ? "No." + String(code / 10) + " " : String("")) + (code % 10 < 6 ? b[code % 10] : "?");
+  return code == 1 ? (slot == BB_WEB ? "request" : "write") : "?";
+}
+
 // Wi-Fi history names the saved network, never its name (logs are shared)
 static String wname(int k) { return String("network ") + (k + 1) + (k == wifiPrefNet() && wifiPref >= 2 ? " (preferred)" : ""); }
 static bool wifiSetup = false;  // setup access point running (not saved)
@@ -751,7 +784,10 @@ static bool transact(Link &L, const Bytes &req, Bytes &frame) {
   while (pumpRx(L, stale)) {}
   L.plainBuf.clear();
   if (L.encrypted) L.crypto.clearBuffer();
+  uint16_t bbu = (uint16_t)((&L - links) + 1) * 10;
+  bbMark(BB_BLE, bbu + 1, addr);
   bleWrite(L, L.encrypted ? L.crypto.encrypt(req) : req);
+  bbMark(BB_BLE, bbu + 2, addr);
   uint32_t t0 = millis();
   while (millis() - t0 < respTimeoutMs) {
     if (!L.client->isConnected()) return false;
@@ -785,10 +821,12 @@ static bool transact(Link &L, const Bytes &req, Bytes &frame) {
         if (!quietModbus) Serial.printf("[modbus] exception 0x%02x (reg %u)\n", frame[2], addr);
         return false;
       }
+      bbMark(BB_BLE, bbu + 3, addr);
       return true;
     }
     delay(5);
   }
+  bbMark(BB_BLE, bbu + 4, addr);
   if (!quietModbus) Serial.printf("[modbus %s] timeout (reg %u)\n", L.dev.addr.c_str(), addr);
   return false;
 }
@@ -3202,7 +3240,7 @@ static void handleRoot() {
   const char *ln[] = {"明るさ2", "明るさ5", "明るさ8", "全灯(10)"};
   for (int k = 0; k < 4; k++)
     h += "<a class=b href='/api/extlight?level=" + String(lv[k]) + "'>" + ln[k] + "</a>";
-  h += "<p><a href='/'>更新</a> ・ <a href='/settings'>設定</a> ・ <a href='/charger'>Charger</a> ・ <a href='/update'>更新</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
+  h += "<p><a href='/'>更新</a> ・ <a href='/settings'>設定</a> ・ <a href='/charger'>Charger</a> ・ <a href='/update'>更新</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SD</a> ・ <a href='/logs'>ログ</a> ・ "
        "<a href='/shortcuts'>ショートカット</a> ・ <a href='/wifi'>Wi-Fi 設定</a></p>"
        "<script>fetch('/api/time?epoch='+Math.floor(Date.now()/1000))</script></body></html>";
   web.send(200, "text/html; charset=utf-8", h);
@@ -3235,6 +3273,183 @@ static void handleWifiSave() {
   web.send(200, "text/html; charset=utf-8", h);
   Serial.printf("[wifi] network set: %s\n", wifiSsid.c_str());
   wifiApplyAt = millis() + 1500;  // leave setup mode after the page has been sent
+}
+
+
+// ---- logs as one ZIP (/logs.zip) and to Discord, as on the Tab5 ----
+// Never the settings file (it holds the Wi-Fi passwords).
+static String htmlEsc(const String &s);
+static void sendPage(const String &body);
+static String logNick;          // the name the logs are sent under (/logs page)
+static bool logAuto = false;    // send after an abnormal restart
+static volatile int logSendReq = 0;  // 1 = send once Wi-Fi is up
+static String logSendMsg, logSendWhy;
+static void loadLogPrefs() {
+  Preferences p;
+  p.begin("logs", true);
+  logNick = p.getString("nick", "");
+  logAuto = p.getBool("auto", false);
+  p.end();
+}
+static void saveLogPrefs() {
+  Preferences p;
+  p.begin("logs", false);
+  p.putString("nick", logNick);
+  p.putBool("auto", logAuto);
+  p.end();
+  sdSettingsDirty = true;
+}
+static String statusText() {
+  String t = "Display Plus CoreS3 fw " FW_VER " (" + String(bluetti_ota_channel()) + ")\n";
+  t += "up " + String(millis() / 60000) + " min, heap " + String(ESP.getFreeHeap()) + " (min " + String(ESP.getMinFreeHeap()) +
+       "), psram " + String(ESP.getFreePsram()) + "\n";
+  t += "reset reason " + String((int)esp_reset_reason()) + ", wifi " + wifiStateText() + " " + wname(wifiCur) + "\n";
+  Lock l;
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    if (!slots[i].valid()) continue;
+    const Link &L = links[i];
+    t += String(i + 1) + ": " + deviceLabel(slots[i]) + " " + L.status.model + " " + L.conn + " conn " + String(L.nConn) +
+         " fail " + String(L.nFail) + " lost " + String(L.nLost) + " soc " + String(L.status.soc) + "\n";
+  }
+  return t;
+}
+static void buildLogZip(ZipW &z) {
+  String st = statusText();
+  z.addMem("status.txt", (const uint8_t *)st.c_str(), st.length(), time(nullptr));
+  auto addPath = [&](const String &path, const String &name) {
+    if (!sdOk) return;
+    File f = SD.open(path.c_str(), FILE_READ);
+    if (f && !f.isDirectory()) z.addFile(name, f);
+    if (f) f.close();
+  };
+  addPath(SD_EVENTS, "logs/events.txt");
+  addPath(SD_EVENTS_OLD, "logs/events.old");
+  addPath(SD_ENERGY, "energy.txt");
+  if (clockValid()) {  // today and yesterday
+    time_t now = time(nullptr);
+    for (int back = 1; back >= 0; back--) {
+      time_t t = now - back * 86400;
+      struct tm tm;
+      localtime_r(&t, &tm);
+      char d[12], y[6], m[4];
+      strftime(d, sizeof d, "%Y%m%d", &tm);
+      strftime(y, sizeof y, "%Y", &tm);
+      strftime(m, sizeof m, "%m", &tm);
+      addPath(String(SD_LOGDIR) + "/" + d + ".csv", String("log/") + d + ".csv");
+      addPath(String("/bluetti/data/") + y + "/" + m + "/" + d + ".csv", String("data/") + d + ".csv");
+    }
+  }
+  z.finish();
+}
+static void handleLogsZip() {
+  String name = "cores3-logs-" + (clockValid() ? clockText("%Y%m%d-%H%M") : String("now")) + ".zip";
+  web.sendHeader("Content-Disposition", "attachment; filename=" + name);
+  web.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  web.send(200, "application/zip", "");
+  ZipW z;
+  z.sink = [](const uint8_t *p, size_t n) {
+    web.sendContent((const char *)p, n);
+    return true;
+  };
+  buildLogZip(z);
+  web.sendContent("");
+}
+static bool logSendOnce(const String &why) {
+  if (!LOGSEND_WEBHOOK[0]) { logSendMsg = "no Discord address in this build"; return false; }
+  if (!logNick.length()) { logSendMsg = "no nickname"; return false; }
+  if (!wifiConnected()) { logSendMsg = "no Wi-Fi"; return false; }
+  const size_t CAP = 4u * 1024 * 1024;
+  uint8_t *buf = (uint8_t *)ps_malloc(CAP);
+  if (!buf) { logSendMsg = "no memory"; return false; }
+  size_t n = 0;
+  ZipW z;
+  z.sink = [&](const uint8_t *p, size_t k) {
+    if (n + k > CAP) return false;
+    memcpy(buf + n, p, k);
+    n += k;
+    return true;
+  };
+  buildLogZip(z);
+  if (!z.ok) { free(buf); logSendMsg = "logs too large"; return false; }
+  String head = "**" + logNick + "**  CoreS3 v" FW_VER " (" + String(bluetti_ota_channel()) + ")  -  " + why;
+  String json = "{\"content\":\"";
+  for (size_t i = 0; i < head.length(); i++) {
+    char c = head[i];
+    if (c == '"' || c == '\\') json += '\\';
+    if ((unsigned char)c >= 32) json += c;
+  }
+  json += "\"}";
+  String fname = logNick + "-cores3-" + (clockValid() ? clockText("%Y%m%d-%H%M") : String("now")) + ".zip";
+  for (size_t i = 0; i < fname.length(); i++)
+    if (strchr(" \"/\\", fname[i])) fname[i] = '_';
+  const char *B = "----displayplus7f3a9c";
+  String p1 = String("--") + B + "\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n" +
+              json + "\r\n--" + B + "\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"" + fname +
+              "\"\r\nContent-Type: application/zip\r\n\r\n";
+  String p2 = String("\r\n--") + B + "--\r\n";
+  String url = String(LOGSEND_WEBHOOK) + "?wait=true";
+  esp_http_client_config_t cfg = {};
+  cfg.url = url.c_str();
+  cfg.method = HTTP_METHOD_POST;
+  cfg.timeout_ms = 30000;
+  cfg.crt_bundle_attach = esp_crt_bundle_attach;
+  esp_http_client_handle_t c = esp_http_client_init(&cfg);
+  bool ok = false;
+  logSendMsg = "no connection to Discord";
+  if (c) {
+    String ct = String("multipart/form-data; boundary=") + B;
+    esp_http_client_set_header(c, "Content-Type", ct.c_str());
+    if (esp_http_client_open(c, p1.length() + n + p2.length()) == ESP_OK) {
+      bool w = esp_http_client_write(c, p1.c_str(), p1.length()) == (int)p1.length();
+      for (size_t o = 0; w && o < n; o += 4096) {
+        int k = (int)min((size_t)4096, n - o);
+        w = esp_http_client_write(c, (const char *)buf + o, k) == k;
+      }
+      if (w) w = esp_http_client_write(c, p2.c_str(), p2.length()) == (int)p2.length();
+      if (w && esp_http_client_fetch_headers(c) >= 0) {
+        int stc = esp_http_client_get_status_code(c);
+        ok = stc == 200 || stc == 204;
+        logSendMsg = ok ? "sent (" + String(n / 1024) + " KB)" : "Discord answered " + String(stc);
+      } else {
+        logSendMsg = "sending broke off";
+      }
+    }
+    esp_http_client_cleanup(c);
+  }
+  free(buf);
+  evLog("log send (" + why + "): " + logSendMsg);
+  return ok;
+}
+static void logSendLoop() {
+  if (!logSendReq || !wifiConnected()) return;
+  logSendReq = 0;
+  logSendOnce(logSendWhy);
+}
+static void handleLogs() {
+  if (web.hasArg("send")) {
+    logSendWhy = "sent from the web page";
+    logSendReq = 1;
+    logSendMsg = "sending...";
+    web.sendHeader("Location", "/logs");
+    web.send(303);
+    return;
+  }
+  if (web.hasArg("nick")) {
+    logNick = web.arg("nick");
+    logNick.trim();
+    if (logNick.length() > 20) logNick = logNick.substring(0, 20);
+    logAuto = web.arg("auto") == "1";
+    saveLogPrefs();
+  }
+  String h = "<h2>ログ</h2><p><a href='/logs.zip'>ログを ZIP でダウンロード</a>（設定ファイルは入りません）</p>";
+  if (LOGSEND_WEBHOOK[0]) {
+    h += "<h3>開発者に送る（Discord）</h3><form method=get action=/logs>ニックネーム<input name=nick value='" + htmlEsc(logNick) +
+         "' maxlength=20><label><input type=checkbox name=auto value=1" + String(logAuto ? " checked" : "") +
+         "> 異常な再起動のあと自動で送る</label><button type=submit>保存</button></form>";
+    h += "<p><a href='/logs?send=1'>今すぐログを送る</a></p>";
+    if (logSendMsg.length()) h += "<p class=s>前回：" + htmlEsc(logSendMsg) + "</p>";
+  }
+  sendPage(h);
 }
 
 static void sdWebRoutes();
@@ -3867,8 +4082,6 @@ static uint32_t restartAt = 0;  // reboot after a restore (once the answer has b
 static const int SD_CS = 4;
 static const char *SD_DIR = "/bluetti";
 static const char *SD_SETTINGS = "/bluetti/settings.txt";
-static const char *SD_ENERGY = "/bluetti/energy.txt";
-static const char *SD_LOGDIR = "/bluetti/log";
 static const uint32_t LOG_INTERVAL_MS = 60000;
 static const uint32_t SD_RETRY_MS = 300000;  // no card: look again every 5 min (or when an SD page is opened)
 static String sdLastBackup = "-";
@@ -3953,6 +4166,8 @@ static bool sdMount(bool formatIfUnreadable) {
   if (sdOk) {
     SD.mkdir(SD_DIR);
     SD.mkdir(SD_LOGDIR);
+    SD.mkdir("/bluetti/logs");
+    SD.mkdir("/bluetti/data");
   }
   Serial.printf("[sd] %s\n", sdOk ? "card ready" : "no card");
   return sdOk;
@@ -4240,6 +4455,40 @@ static void sdLogTick() {
             "batt_v,batt_a,batt_w,state,min_to_full,min_to_empty,pack_soc,pack_temp_c\n");
   f.print(lines);
   f.close();
+  // the same minute in the Tab5's columns (DATA/YYYY/MM/YYYYMMDD.csv): what the
+  // Windows app DisplayPlusCollector reads through /api/csv
+  if (clockValid()) {
+    String y = clockText("%Y"), m = clockText("%m"), d = clockText("%Y%m%d");
+    SD.mkdir("/bluetti/data");
+    String dir = String("/bluetti/data/") + y;
+    SD.mkdir(dir.c_str());
+    dir += "/" + m;
+    SD.mkdir(dir.c_str());
+    String fn2 = dir + "/" + d + ".csv";
+    bool isNew2 = !SD.exists(fn2.c_str());
+    String rows;
+    {
+      Lock l;
+      String t = clockText("%Y-%m-%d %H:%M");
+      for (int i = 0; i < MAX_SLOTS; i++) {
+        Link &L = links[i];
+        if (L.st != Link::Live || !L.status.valid) continue;
+        const Status &st = L.status;
+        char b[200];
+        snprintf(b, sizeof b, "%s,%d,%s,%d,%d,%d,%d,%d,%.2f,%.1f,%d,%.0f\n", t.c_str(), i + 1, st.model.c_str(), st.soc,
+                 st.acIn, st.dcIn, st.acOut, st.dcOut, st.packV100 >= 0 ? st.packV100 / 100.0f : 0.0f,
+                 st.packI >= 0 ? st.packI / 10.0f : 0.0f, st.packTemp > -100 ? st.packTemp : 0,
+                 L.energy.remValid ? L.energy.remWh : 0.0f);
+        rows += b;
+      }
+    }
+    File g = SD.open(fn2.c_str(), FILE_APPEND);
+    if (g) {
+      if (isNew2) g.print("time,unit,model,soc,ac_in,dc_in,ac_out,dc_out,pack_v,pack_a,temp_c,rem_wh\n");
+      g.print(rows);
+      g.close();
+    }
+  }
 }
 
 static void sdLoop() {
@@ -4265,6 +4514,7 @@ static void sdLoop() {
       Lock l;
       lines.swap(evPending);
     }
+    SD.mkdir("/bluetti/logs");
     File f = SD.open(SD_EVENTS, FILE_APPEND);
     if (f) {
       if (f.size() > 512 * 1024) {  // keep it small: start over (the old one kept as .OLD)
@@ -4512,7 +4762,7 @@ static String htmlEsc(const String &s) {
 static void sendPage(const String &body) {
   String h = PAGE_HEAD;
   h += body;
-  h += "<p><a href='/'>操作</a> ・ <a href='/settings'>設定</a> ・ <a href='/charger'>Charger</a> ・ <a href='/update'>更新</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SDとログ</a> ・ "
+  h += "<p><a href='/'>操作</a> ・ <a href='/settings'>設定</a> ・ <a href='/charger'>Charger</a> ・ <a href='/update'>更新</a> ・ <a href='/stats'>統計</a> ・ <a href='/sd'>SD</a> ・ <a href='/logs'>ログ</a> ・ "
        "<a href='/shortcuts'>ショートカット</a></p></body></html>";
   web.send(200, "text/html; charset=utf-8", h);
 }
@@ -5398,6 +5648,8 @@ static void handleShortcuts() {
 
 static void sdWebRoutes() {
   web.on("/charger", HTTP_GET, handleCharger);
+  web.on("/logs", HTTP_GET, handleLogs);
+  web.on("/logs.zip", HTTP_GET, handleLogsZip);
   web.on("/update", HTTP_GET, handleUpdate);
   web.on("/settings", HTTP_GET, handleSettingsForm);
   web.on("/settings", HTTP_POST, handleSettingsSave);
@@ -5468,6 +5720,34 @@ void setup() {
   M5.Display.setBrightness(0);
   dataLock = xSemaphoreCreateRecursiveMutex();
   clockFromRtc();
+  {  // black box: after an abnormal restart, say what each part was doing
+    esp_reset_reason_t r = esp_reset_reason();
+    bool abnormal = r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT ||
+                    r == ESP_RST_BROWNOUT;
+    static const char *why[] = {"unknown", "power on", "reset pin", "software", "crash", "int watchdog",
+                                "task watchdog", "watchdog", "deep sleep", "brownout", "sdio"};
+    evLog(String("boot: ") + ((int)r >= 0 && (int)r <= 10 ? why[(int)r] : "?") + " code=" + String((int)r));
+    if (abnormal && g_bb.magic != BB_MAGIC) evLog("blackbox: empty - the power was cut (power button or supply), not a freeze");
+    if (abnormal && g_bb.magic == BB_MAGIC) {
+      static const char *sn[BB_SLOTS] = {"main", "ble", "web", "sd"};
+      String line = "blackbox:";
+      for (int k = 0; k < BB_SLOTS; k++) {
+        if (!g_bb.s[k].ms) continue;
+        uint32_t age = g_bb.now - g_bb.s[k].ms;
+        line += String(" ") + sn[k] + "=" + bbName(k, g_bb.s[k].code);
+        if (g_bb.s[k].arg) line += "(" + String(g_bb.s[k].arg) + ")";
+        line += " " + String(age / 1000) + "." + String(age % 1000 / 100) + "s";
+      }
+      evLog(line);
+    }
+    memset(&g_bb, 0, sizeof(g_bb));
+    g_bb.magic = BB_MAGIC;
+    loadLogPrefs();
+    if (abnormal && logAuto) {  // sent once Wi-Fi is up
+      logSendWhy = String("after an abnormal restart (") + why[(int)r] + ")";
+      logSendReq = 1;
+    }
+  }
   sntp_set_time_sync_notification_cb(onNtpSync);
   loadSlots();
   loadShortcuts();
@@ -5603,11 +5883,16 @@ void loop() {
   }
   if (lastLoop && now - lastLoop > 80) Serial.printf("[ui] loop stalled %lu ms\n", (unsigned long)(now - lastLoop));
   lastLoop = now;
+  bbMark(BB_MAIN, 1);
   M5.update();
   handleSerial();
   handleInput();
+  bbMark(BB_MAIN, 2);
   wifiLoop();
+  logSendLoop();
+  bbMark(BB_MAIN, 3);
   sdLoop();
+  bbMark(BB_MAIN, 4);
   if (restartAt && due(restartAt)) {
     Serial.println("[sys] restarting after a restore");
     Serial.flush();
@@ -5643,5 +5928,6 @@ void loop() {
     lastFrame = millis();
     render();
   }
+  bbMark(BB_MAIN, 5);
   delay(5);
 }
