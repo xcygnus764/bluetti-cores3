@@ -283,8 +283,30 @@ static void resetStandby(int i) {  // standard values for the station now in slo
 // point BLUETTI-SETUP; the phone joins it and opens http://192.168.4.1
 static const char *SETUP_SSID = "BLUETTI-SETUP", *SETUP_PASS = "bluetti1234";
 static const char *MDNS_NAME = "bluetti-cores3";  // http://bluetti-cores3.local (the Tab5 uses bluetti.local)
-static String wifiSsid, wifiPass;
+static String wifiSsid, wifiPass;    // network 1 (master)
+static String wifiSsid2, wifiPass2;  // network 2 (slave), as on the Tab5
+// 0 network 1 only, 1 network 2 only, 2 network 1 first, 3 network 2 first
+static int wifiPref = 0;
+static int wifiCur = 0;              // the network being used now (0 / 1)
 static bool wifiOn = false;     // user switch (saved)
+static const String &netSsid(int k) { return k ? wifiSsid2 : wifiSsid; }
+static const String &netPass(int k) { return k ? wifiPass2 : wifiPass; }
+static int wifiPrefNet() { return (wifiPref == 1 || wifiPref == 3) ? 1 : 0; }
+static bool wifiAny() { return wifiSsid.length() || wifiSsid2.length(); }
+
+// ---- operation history (EVENTS.TXT on the SD card), as on the Tab5 ----
+// Lines are kept in memory and written by the main loop (sdLoop).
+static std::vector<String> evPending;
+static const char *SD_EVENTS = "/EVENTS.TXT", *SD_EVENTS_OLD = "/EVENTS.OLD";
+static String clockText(const char *fmt);
+static void evLog(const String &line) {
+  String t = clockText("%Y-%m-%d %H:%M:%S") + " " + line;
+  Serial.println("[event] " + line);
+  Lock l;
+  if (evPending.size() < 64) evPending.push_back(t);
+}
+// Wi-Fi history names the saved network, never its name (logs are shared)
+static String wname(int k) { return String("network ") + (k + 1) + (k == wifiPrefNet() && wifiPref >= 2 ? " (preferred)" : ""); }
 static bool wifiSetup = false;  // setup access point running (not saved)
 
 static void loadWifi() {
@@ -292,6 +314,9 @@ static void loadWifi() {
   p.begin("wifi", true);
   wifiSsid = p.getString("ssid", "");
   wifiPass = p.getString("pass", "");
+  wifiSsid2 = p.getString("ssid2", "");
+  wifiPass2 = p.getString("pass2", "");
+  wifiPref = constrain((int)p.getUChar("pref", 0), 0, 3);
   wifiOn = p.getBool("on", false);
   p.end();
 }
@@ -300,6 +325,9 @@ static void saveWifi() {
   p.begin("wifi", false);
   p.putString("ssid", wifiSsid);
   p.putString("pass", wifiPass);
+  p.putString("ssid2", wifiSsid2);
+  p.putString("pass2", wifiPass2);
+  p.putUChar("pref", (uint8_t)wifiPref);
   p.putBool("on", wifiOn);
   p.end();
   sdSettingsDirty = true;
@@ -335,7 +363,7 @@ static void loadShortcuts() {
 static bool wifiConnected() { return WiFi.status() == WL_CONNECTED; }
 static const char *wifiStateText() {
   if (wifiSetup) return "SETUP MODE";
-  if (!wifiSsid.length()) return "NOT SET";
+  if (!wifiAny()) return "NOT SET";
   if (!wifiOn) return "OFF";
   return wifiConnected() ? "CONNECTED" : "CONNECTING...";
 }
@@ -2665,7 +2693,7 @@ static void renderWifi() {
   struct Row { const char *k; String v; };
   String ip = wifiConnected() ? WiFi.localIP().toString() : String("-");
   Row rows[4] = {{"STATUS", wifiStateText()},
-                 {"NETWORK", wifiSsid.length() ? wifiSsid : String("-")},
+                 {"NETWORK", netSsid(wifiCur).length() ? netSsid(wifiCur) : String("-")},
                  {"ADDRESS", ip},
                  {"NAME", wifiConnected() ? String("bluetti-cores3.local") : String("-")}};
   int n = 4;
@@ -2687,7 +2715,7 @@ static void renderWifi() {
   canvas.setFont(&fHdr.font);
   drawHeaderButton(R_WIFI_SETUP, wifiSetup ? "STOP SETUP" : "SETUP", wifiSetup ? C_AMBER : C_OFF,
                    wifiSetup ? C_BG : C_TEXT);
-  bool canOn = wifiSsid.length() > 0;
+  bool canOn = wifiAny();
   drawHeaderButton(R_WIFI_ONOFF, wifiOn ? "WIFI ON" : "WIFI OFF", wifiOn ? C_GREEN : C_OFF,
                    wifiOn ? C_BG : (canOn ? C_TEXT : C_SUB));
 }
@@ -3236,13 +3264,27 @@ static void webBegin() {
 }
 
 // bring the radio into the state the settings ask for
+// Which saved network to start with, as on the Tab5's WI-FI CHOICE.
+static int wifiStartNet() {
+  int k = wifiPrefNet();
+  if (!netSsid(k).length() && wifiPref >= 2) k ^= 1;  // the first choice is not set: the other one
+  return k;
+}
+static void wifiBegin(int k) {
+  wifiCur = k;
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(netSsid(k).c_str(), netPass(k).c_str());
+  Serial.printf("[wifi] connecting to network %d\n", k + 1);
+  evLog("wifi: connecting to " + wname(k));
+}
 static void wifiApply() {
   WiFi.setHostname(MDNS_NAME);
+  bool canJoin = wifiOn && netSsid(wifiStartNet()).length();
   if (wifiSetup) {
     WiFi.mode(WIFI_AP_STA);
     WiFi.softAP(SETUP_SSID, SETUP_PASS);
     Serial.printf("[wifi] setup access point %s up\n", SETUP_SSID);
-  } else if (wifiOn && wifiSsid.length()) {
+  } else if (canJoin) {
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_STA);
   } else {
@@ -3251,15 +3293,36 @@ static void wifiApply() {
     Serial.println("[wifi] off");
     return;
   }
-  if (wifiOn && wifiSsid.length()) {
-    WiFi.setAutoReconnect(true);
-    WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
-    Serial.printf("[wifi] connecting to %s\n", wifiSsid.c_str());
+  if (canJoin) {
+    WiFi.disconnect(false);  // let go of the old network first: a new one takes effect at once
+    wifiBegin(wifiStartNet());
   }
   webBegin();
 }
 
+// Disconnect reasons in the history: the start of a run, then every 20th.
+static volatile int wifiLastReason = 0;
+static int wifiFails = 0;
+static const char *wreason(int r) {
+  switch (r) {
+    case 2: return "auth expired";
+    case 15: case 204: return "wrong password?";
+    case 201: return "not found";
+    case 200: return "signal lost";
+    case 202: return "auth failed";
+    case 203: return "assoc failed";
+    case 8: return "left";
+    default: return "other";
+  }
+}
+
 static void wifiLoop() {
+  static bool evHooked = false;
+  if (!evHooked) {
+    evHooked = true;
+    WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) { wifiLastReason = info.wifi_sta_disconnected.reason; },
+                 ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  }
   if (wifiApplyAt && due(wifiApplyAt)) {  // the form was saved: leave setup, join the network
     wifiApplyAt = 0;
     wifiSetup = false;
@@ -3270,32 +3333,72 @@ static void wifiLoop() {
   web.handleClient();
   wl_status_t ws = WiFi.status();
   if (ws != lastWifiStatus) {
+    wl_status_t was = lastWifiStatus;
     lastWifiStatus = ws;
     if (ws == WL_CONNECTED) {
       Serial.printf("[wifi] connected, http://%s/  (http://%s.local/)\n", WiFi.localIP().toString().c_str(), MDNS_NAME);
+      evLog("wifi: joined " + wname(wifiCur) + " ip " + WiFi.localIP().toString() + " rssi " + String(WiFi.RSSI()));
+      wifiFails = 0;
       configTzTime("JST-9", "ntp.nict.jp", "pool.ntp.org");  // clock from the network (kept in the RTC)
       if (!mdnsStarted && MDNS.begin(MDNS_NAME)) {
         MDNS.addService("http", "tcp", 80);
+        MDNS.addServiceTxt("http", "tcp", "dp", "cores3");  // a Tab5 finds standalone CoreS3s by this
         mdnsStarted = true;
       }
     }
-    if (ws != WL_CONNECTED) Serial.printf("[wifi] link lost (status %d)\n", (int)ws);
+    if (ws != WL_CONNECTED) {
+      Serial.printf("[wifi] link lost (status %d)\n", (int)ws);
+      int r = wifiLastReason;
+      if (was == WL_CONNECTED) evLog("wifi: lost " + wname(wifiCur) + " (" + wreason(r) + " " + String(r) + ")");
+    }
     requestRender();
   }
   // Watchdog: the built-in auto-reconnect sometimes stalls and the screen stays
   // on "connecting". If the link is down for 20 s, restart the connection
-  // ourselves, then again every 30 s until it comes back.
+  // ourselves (the other saved network when the choice allows), then again
+  // every 30 s until it comes back.
   static uint32_t lostAt = 0, kickAt = 0;
-  if (ws == WL_CONNECTED || wifiSetup || !wifiOn || !wifiSsid.length()) {
+  if (ws == WL_CONNECTED || wifiSetup || !wifiOn || !wifiAny()) {
     lostAt = 0;
   } else if (!lostAt) {
     lostAt = millis();
   } else if (millis() - lostAt > 20000 && millis() - kickAt > 30000) {
     kickAt = millis();
-    Serial.printf("[wifi] still down after %lus, reconnecting to %s\n",
-                  (unsigned long)((millis() - lostAt) / 1000), wifiSsid.c_str());
+    wifiFails++;
+    int r = wifiLastReason;
+    if (wifiFails <= 3 || wifiFails % 20 == 0)
+      evLog("wifi: " + wname(wifiCur) + " not joined (" + wreason(r) + " " + String(r) + ") try " + String(wifiFails));
+    int k = wifiCur;
+    if (wifiPref >= 2 && netSsid(k ^ 1).length()) {
+      k ^= 1;
+      evLog("wifi: no luck with " + wname(wifiCur) + ", trying " + wname(k));
+    }
     WiFi.disconnect(false);
-    WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+    wifiBegin(k);
+  }
+  // Preferred network back in range (an iPhone hotspot hides after a while):
+  // look for it by name every 30 s while on the other one, as on the Tab5.
+  static uint32_t scanAt = 0;
+  static bool scanning = false;
+  int want = wifiPrefNet();
+  if (ws == WL_CONNECTED && wifiPref >= 2 && wifiCur != want && netSsid(want).length() && !wifiSetup) {
+    if (!scanning && millis() - scanAt > 30000) {
+      scanAt = millis();
+      scanning = WiFi.scanNetworks(true, false, false, 120, 0, netSsid(want).c_str()) == WIFI_SCAN_RUNNING;
+    } else if (scanning) {
+      int n = WiFi.scanComplete();
+      if (n != WIFI_SCAN_RUNNING) {
+        scanning = false;
+        bool found = false;
+        for (int i = 0; i < n; i++) found |= WiFi.SSID(i) == netSsid(want);
+        WiFi.scanDelete();
+        if (found) {
+          evLog("wifi: " + wname(want) + " is back in range - switching");
+          WiFi.disconnect(false);
+          wifiBegin(want);
+        }
+      }
+    }
   }
 }
 
@@ -3389,7 +3492,7 @@ static void listTap(int x, int y) {
       wifiApply();
       requestRender();
     } else if (R_WIFI_ONOFF.hit(x, y)) {
-      if (!wifiSsid.length()) {
+      if (!wifiAny()) {
         sndError();
         flash = "SET A NETWORK WITH SETUP";
         flashUntil = millis() + 3000;
@@ -3919,6 +4022,9 @@ static String settingsText() {
   s += "wifi.ssid=" + wifiSsid + "\n";
   s += "wifi.pass=" + wifiPass + "\n";
   s += "wifi.on=" + String(wifiOn ? 1 : 0) + "\n";
+  s += "wifi.ssid2=" + wifiSsid2 + "\n";
+  s += "wifi.pass2=" + wifiPass2 + "\n";
+  s += "wifi.pref=" + String(wifiPref) + "\n";
   for (int k = 0; k < SC_MAX; k++) {
     if (!scUrl[k].length()) continue;
     s += "shortcut" + String(k + 1) + ".name=" + scName[k] + "\n";
@@ -4000,9 +4106,12 @@ static bool sdRestore() {
   saveEnergyMode();
   brightMode = constrain((int)kvGet(kv, "bright", "0").toInt(), 0, BR_COUNT - 1);
   saveBrightMode();
-  if (kvGet(kv, "wifi.ssid").length()) {
+  if (kvGet(kv, "wifi.ssid").length() || kvGet(kv, "wifi.ssid2").length()) {
     wifiSsid = kvGet(kv, "wifi.ssid");
     wifiPass = kvGet(kv, "wifi.pass");
+    wifiSsid2 = kvGet(kv, "wifi.ssid2");
+    wifiPass2 = kvGet(kv, "wifi.pass2");
+    wifiPref = constrain((int)kvGet(kv, "wifi.pref", "0").toInt(), 0, 3);
     wifiOn = kvGet(kv, "wifi.on", "0") == "1";
     saveWifi();
   }
@@ -4149,6 +4258,25 @@ static void sdLoop() {
   }
   sdFlush();
   sdLogTick();
+  // operation history: append what has been logged since the last pass
+  if (sdOk && !evPending.empty()) {
+    std::vector<String> lines;
+    {
+      Lock l;
+      lines.swap(evPending);
+    }
+    File f = SD.open(SD_EVENTS, FILE_APPEND);
+    if (f) {
+      if (f.size() > 512 * 1024) {  // keep it small: start over (the old one kept as .OLD)
+        f.close();
+        SD.remove(SD_EVENTS_OLD);
+        SD.rename(SD_EVENTS, SD_EVENTS_OLD);
+        f = SD.open(SD_EVENTS, FILE_APPEND);
+      }
+      for (auto &t : lines) f.println(t);
+      f.close();
+    }
+  }
 }
 
 // ---- device screen: SD page (WI-FI page > SD) ----
@@ -4419,6 +4547,14 @@ static void handleSettingsForm() {
   if (lightOk) h += "<p class=s>今の周りの明るさ（センサー値）：" + String(lightRaw) + "　画面：" + String(brightNow) + " / 255</p>";
   h += "<h3>Wi-Fi</h3>ネットワーク名（SSID）<input name=ssid value='" + htmlEsc(wifiSsid) +
        "'>パスワード<input name=pass type=password placeholder='変えない場合は空欄'>"
+       "<p class=s>2つめのネットワーク（車の iPhone と家の Wi-Fi など）</p>ネットワーク名 2<input name=ssid2 value='" +
+       htmlEsc(wifiSsid2) + "'>パスワード 2<input name=pass2 type=password placeholder='変えない場合は空欄'>"
+       "使い方<select name=wpref>" + [&]() {
+         const char *n[4] = {"1 だけ", "2 だけ", "1 を優先（なければ 2）", "2 を優先（なければ 1）"};
+         String o;
+         for (int k = 0; k < 4; k++) o += String("<option value=") + k + (wifiPref == k ? " selected" : "") + ">" + n[k] + "</option>";
+         return o;
+       }() + "</select><p class=s>優先の方が見えなくなったらもう一方へ、戻ってきたら 30 秒以内に優先の方へ切り替えます。</p>"
        "<label><input type=checkbox name=wifion value=1" +
        String(wifiOn ? " checked" : "") + "> Wi-Fi を使う</label>";
   h += "<h3>追加のショートカット</h3><p class=s>標準の「電源」ショートカットのほかに配りたいものがあれば、iCloud の共有リンクを登録します。</p>";
@@ -4459,9 +4595,16 @@ static void handleSettingsSave() {
   String ss = web.arg("ssid");
   ss.trim();
   bool on = web.arg("wifion") == "1";
-  if (ss.length() && (ss != wifiSsid || web.arg("pass").length() || on != wifiOn)) {
+  String ss2 = web.arg("ssid2");
+  ss2.trim();
+  int pref = constrain((int)web.arg("wpref").toInt(), 0, 3);
+  if ((ss.length() || ss2.length()) &&
+      (ss != wifiSsid || web.arg("pass").length() || ss2 != wifiSsid2 || web.arg("pass2").length() || on != wifiOn || pref != wifiPref)) {
     if (ss != wifiSsid || web.arg("pass").length()) wifiPass = web.arg("pass");
+    if (ss2 != wifiSsid2 || web.arg("pass2").length()) wifiPass2 = web.arg("pass2");
     wifiSsid = ss;
+    wifiSsid2 = ss2;
+    wifiPref = pref;
     wifiOn = on;
     saveWifi();
     wifiChanged = true;
@@ -5392,7 +5535,7 @@ void setup() {
   xTaskCreatePinnedToCore(keyTask, "blekey", 16 * 1024, nullptr, 2, nullptr, 0);  // key exchanges (ECDH needs stack)
 
   loadWifi();  // Wi-Fi remote: only if a network has been set and switched on
-  if (wifiOn && wifiSsid.length()) wifiApply();
+  if (wifiOn && wifiAny()) wifiApply();
 }
 
 // Serial debug: 'F' forgets all registered stations and reboots, 'T' shows sample data.
