@@ -153,6 +153,7 @@ struct Device {
   bool valid() const { return addr.length() > 0; }
 };
 static std::vector<Device> found;  // everything seen while scanning (no limit)
+static volatile uint32_t nearWantAt = 0;  // the Tab5 asked for the nearby list (scan fully for a while)
 static Preferences prefs;
 
 // ---- registered stations: slots No.1-No.8 (index 0-7), kept in flash ----
@@ -1787,7 +1788,8 @@ static void bleStep() {
 
   // scan while the list is open or any registered station is not connected;
   // no scan during a key exchange, and only a light scan while others are connected
-  bool needScan = listOpen, anyConnected = false, anyHandshake = false;
+  bool remoteNear = nearWantAt && millis() - nearWantAt < 15000;  // the Tab5 shows this CoreS3's NEARBY list
+  bool needScan = listOpen || remoteNear, anyConnected = false, anyHandshake = false;
   for (int i = 0; i < MAX_SLOTS; i++) {
     if (!links[i].dev.valid()) continue;
     if (links[i].st == Link::Off) needScan = true;
@@ -1795,7 +1797,7 @@ static void bleStep() {
     if (links[i].st == Link::Handshake) anyHandshake = true;
   }
   if (anyHandshake) stopScan();
-  else if (needScan) startScan(!anyConnected || (listOpen && listPage == PAGE_NEAR));
+  else if (needScan) startScan(!anyConnected || (listOpen && listPage == PAGE_NEAR) || remoteNear);
   else stopScan();
 
   // write energy totals now and then (and right away after a 100 % reset)
@@ -3130,6 +3132,19 @@ static String qArg(const String &q, const char *name) {  // ?a=1&b=2
   }
   return "";
 }
+static String urlDec(const String &s) {  // %XX and + from the Tab5's requests
+  String o;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '+') o += ' ';
+    else if (c == '%' && i + 2 < s.length()) {
+      o += (char)strtol(s.substring(i + 1, i + 3).c_str(), nullptr, 16);
+      i += 2;
+    } else o += c;
+  }
+  return o;
+}
+static String settingsCall(const String &route, const String &q, int slot);
 // The same answers as the web API, for requests over the Tab5 link
 static String apiCall(const String &path) {
   int qm = path.indexOf('?');
@@ -3147,6 +3162,10 @@ static String apiCall(const String &path) {
   if (route == "/api/unit") return unitJson(slot);
   if (route == "/api/buckets")
     return bucketsJson(slot, qArg(q, "p").toInt(), qArg(q, "y").toInt(), qArg(q, "m").toInt(), qArg(q, "d").toInt());
+  // ---- settings from the Tab5's screen (signed requests: the Bluetooth link) ----
+  if (route == "/api/cfg" || route.startsWith("/api/set") || route == "/api/near" || route == "/api/reg" ||
+      route == "/api/del")
+    return settingsCall(route, q, slot);
   if (route == "/api/tab5") {  // the Tab5 says where its page is (its name may not be bluetti.local)
     String u = qArg(q, "url");
     if (u.startsWith("http://") && u.length() < 64) tab5Url = u;
@@ -3446,7 +3465,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-22m"
+#define FW_VER "2026-12-22n"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -4336,12 +4355,12 @@ static bool jsonNum(const String &j, const char *key, float &v, int from = 0) {
 static void wxTask(void *) {
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(5000));
-    if (!wifiConnected() || wxZip.length() != 7) continue;
+    if (!wifiConnected() || (wxZip.length() != 7 && wxLat == 0 && wxLon == 0)) continue;  // home by code or by place
     if (!wxKick && wxAt && millis() - wxAt < 15 * 60000UL) continue;
     if (!wxKick && !wxAt && millis() < 20000) continue;  // let Wi-Fi settle after boot
     wxKick = false;
     String j;
-    if (wxLat == 0 && wxLon == 0) {  // the place for this postal code (once)
+    if (wxLat == 0 && wxLon == 0 && wxZip.length() == 7) {  // the place for this postal code (once)
       float x, y;
       if (httpsGet("https://geoapi.heartrails.com/api/json?method=searchByPostal&postal=" + wxZip, j) &&
           jsonNum(j, "x", x) && jsonNum(j, "y", y)) {
@@ -6975,4 +6994,130 @@ void loop() {
   }
   bbMark(BB_MAIN, 5);
   delay(5);
+}
+
+// ---- settings from the Tab5's screen (requests over the Tab5 link) ----
+static String cfgJson() {
+  String j = "{\"lang\":" + String(uiLang) + ",\"look\":" + String(uiLook) + ",\"touch\":" + String(touchHold) +
+             ",\"bright\":" + String(brightMode) + ",\"limit\":" + String(slotLimit) + ",\"max\":" + String(MAX_SLOTS) +
+             ",\"nick\":" + jsonQ(logNick) + ",\"auto\":" + String(logAuto ? 1 : 0) +
+             ",\"wx\":" + String((wxZip.length() == 7 || wxLat != 0 || wxLon != 0) ? 1 : 0) + ",\"ssid1\":" + jsonQ(wifiSsid) +
+             ",\"ssid2\":" + jsonQ(wifiSsid2) + ",\"pref\":" + String(wifiPref) + ",\"units\":[";
+  Lock l;
+  bool first = true;
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    if (!slots[i].valid()) continue;
+    j += String(first ? "" : ",") + "{\"st\":" + String(i + 1) + ",\"name\":" + jsonQ(deviceLabel(slots[i])) +
+         ",\"cap\":" + String((unsigned long)capWh[i]) + ",\"sbac\":" + String(sbAC[i]) + ",\"sbdc\":" + String(sbDC[i]) + "}";
+    first = false;
+  }
+  return j + "]}";
+}
+static String nearJson() {  // stations seen, not registered here, strongest first (at most 8)
+  Lock l;
+  std::vector<const Device *> v;
+  for (const Device &d : found)
+    if (slotOf(d.addr) < 0 && millis() - d.seen < 60000) v.push_back(&d);
+  std::sort(v.begin(), v.end(), [](const Device *a, const Device *b) { return a->rssi > b->rssi; });
+  String j = "{\"full\":" + String(registeredCount() >= slotLimit ? 1 : 0) + ",\"near\":[";
+  for (size_t k = 0; k < v.size() && k < 8; k++)
+    j += String(k ? "," : "") + "{\"name\":" + jsonQ(deviceLabel(*v[k])) + ",\"addr\":" + jsonQ(v[k]->addr) +
+         ",\"rssi\":" + String(v[k]->rssi) + "}";
+  return j + "]}";
+}
+static void logNickSet(const String &nick, bool autoSend) {
+  logNick = nick.substring(0, 20);
+  logAuto = autoSend;
+  saveLogPrefs();
+  evLog("settings: log nickname copied from the Tab5");
+}
+static String settingsCall(const String &route, const String &q, int slot) {
+  if (route == "/api/cfg") return cfgJson();
+  if (route == "/api/setui") {
+    if (qArg(q, "lang").length()) uiLang = qArg(q, "lang").toInt() ? 1 : 0;
+    if (qArg(q, "look").length()) uiLook = constrain((int)qArg(q, "look").toInt(), 0, 2);
+    if (qArg(q, "touch").length()) touchHold = constrain((int)qArg(q, "touch").toInt(), 0, 2);
+    if (qArg(q, "bright").length()) {
+      brightMode = constrain((int)qArg(q, "bright").toInt(), 0, BR_COUNT - 1);
+      saveBrightMode();
+    }
+    applyLook();
+    Preferences p;
+    p.begin("ui", false);
+    p.putUChar("lang", uiLang);
+    p.putUChar("touch", touchHold);
+    p.putUChar("look", uiLook);
+    p.end();
+    sdSettingsDirty = true;
+    requestRender();
+    evLog("settings: display changed from the Tab5");
+    return "ok";
+  }
+  if (route == "/api/setwx") {  // the Tab5's home spot (1/100000 degrees), "clear" = none
+    if (qArg(q, "clear") == "1") {
+      wxZip = "";
+      wxLat = wxLon = 0;
+    } else {
+      wxZip = "";
+      wxLat = qArg(q, "lat").toInt() / 100000.0f;
+      wxLon = qArg(q, "lon").toInt() / 100000.0f;
+    }
+    wxTemp10 = -9999;
+    saveWx();
+    wxKick = true;
+    evLog("settings: weather place copied from the Tab5");
+    return "ok";
+  }
+  if (route == "/api/setlog") {
+    logNickSet(urlDec(qArg(q, "nick")), qArg(q, "auto") == "1");
+    return "ok";
+  }
+  if (route == "/api/setwifi") {
+    String s1 = urlDec(qArg(q, "s1")), s2 = urlDec(qArg(q, "s2"));
+    if (!s1.length() && !s2.length()) return "no network";
+    wifiSsid = s1;
+    wifiPass = urlDec(qArg(q, "p1"));
+    wifiSsid2 = s2;
+    wifiPass2 = urlDec(qArg(q, "p2"));
+    wifiPref = constrain((int)qArg(q, "pref").toInt(), 0, 3);
+    wifiOn = true;
+    saveWifi();
+    wifiApplyAt = millis() + 3000;
+    evLog("settings: Wi-Fi copied from the Tab5");
+    return "ok";
+  }
+  if (route == "/api/setsb") {
+    if (slot < 0) return "unknown unit";
+    Lock l;
+    if (qArg(q, "ac").length()) sbAC[slot] = constrain((int)qArg(q, "ac").toInt(), 0, (int)SB_MAX);
+    if (qArg(q, "dc").length()) sbDC[slot] = constrain((int)qArg(q, "dc").toInt(), 0, (int)SB_MAX);
+    saveStandby(slot);
+    return "ok";
+  }
+  if (route == "/api/near") {
+    nearWantAt = millis() | 1;
+    return nearJson();
+  }
+  if (route == "/api/reg") {
+    String a = urlDec(qArg(q, "addr"));
+    Lock l;
+    for (const Device &d : found)
+      if (d.addr == a) {
+        int r = registerDevice(d);
+        if (r < 0) return "full";
+        evLog("registered from the Tab5: No." + String(r + 1) + " " + deviceLabel(slots[r]));
+        requestRender();
+        return "ok";
+      }
+    return "not found";
+  }
+  if (route == "/api/del") {
+    if (slot < 0) return "unknown unit";
+    Lock l;
+    evLog("deleted from the Tab5: No." + String(slot + 1) + " " + deviceLabel(slots[slot]));
+    deleteSlot(slot);
+    requestRender();
+    return "ok";
+  }
+  return "unknown request";
 }
