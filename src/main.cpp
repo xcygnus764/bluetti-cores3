@@ -32,6 +32,7 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
+#include <mdns.h>
 #include <math.h>
 #include <esp_task_wdt.h>
 #include <esp_system.h>
@@ -2295,14 +2296,14 @@ static void drawSwitch(const Rect &r, const char *name, int on, bool busy) {
   canvas.fillRoundRect(r.x, r.y, r.w, r.h, 14, bg);
   if (busy) canvas.drawRoundRect(r.x, r.y, r.w, r.h, 14, C_TEXT);
   uint16_t fg = on == 1 ? C_BG : C_TEXT;
-  canvas.setFont(&fBtn.font);
   canvas.setTextColor(fg);
-  int cy = r.y + r.h / 2 + 1;
-  canvas.setTextDatum(textdatum_t::middle_left);
-  drawT(name, r.x + 16, cy);
+  // two lines, like the light button: the Japanese "オン" / "オフ" is too wide beside the name
+  canvas.setTextDatum(textdatum_t::middle_center);
+  canvas.setFont(&fBtn.font);
+  drawT(name, r.x + r.w / 2, r.y + 22);
   const char *st = busy ? "..." : on == 1 ? "ON" : on == 0 ? "OFF" : "-";
-  canvas.setTextDatum(textdatum_t::middle_right);
-  drawT(st, r.x + r.w - 16, cy);
+  canvas.setFont(&fLbl.font);
+  drawT(st, r.x + r.w / 2, r.y + r.h - 16);
 }
 
 // built-in light button (shown only for stations that have one)
@@ -2942,6 +2943,8 @@ static volatile bool linkQWant = false, linkHello = false;
 static uint32_t linkReqs = 0;  // requests answered (shown on the Wi-Fi page)
 static bool mdnsRestart = false;
 static String mdnsName() { return pairNum > 0 ? "bluetti" + String(pairNum) : String(MDNS_NAME); }
+static String mdnsUsed;  // the name it really answers to (another device may hold mdnsName())
+static String tab5Url = "http://bluetti.local/";  // the Tab5's page, as the Tab5 tells it over the link
 static String deviceId() {  // 6 hex digits, the same in the advert and in /api/units
   uint64_t m = ESP.getEfuseMac();
   char b[8];
@@ -3124,6 +3127,11 @@ static String apiCall(const String &path) {
   if (route == "/api/status") return statusJson(slot);
   if (route == "/api/cells") return cellsJson(slot);
   if (route == "/api/unit") return unitJson(slot);
+  if (route == "/api/tab5") {  // the Tab5 says where its page is (its name may not be bluetti.local)
+    String u = qArg(q, "url");
+    if (u.startsWith("http://") && u.length() < 64) tab5Url = u;
+    return "ok";
+  }
   if (route == "/api/led") {
     if (slot < 0) return "unknown unit";
     return setLed(slot, constrain((int)qArg(q, "m").toInt(), 0, 3));
@@ -3195,7 +3203,7 @@ static void renderWifi() {
   Row rows[4] = {{"STATUS", wifiStateText()},
                  {"NETWORK", netSsid(wifiCur).length() ? netSsid(wifiCur) : String("-")},
                  {"ADDRESS", ip},
-                 {"NAME", wifiConnected() ? mdnsName() + ".local" : String("-")}};
+                 {"NAME", wifiConnected() && mdnsUsed.length() ? mdnsUsed + ".local" : String("-")}};
   int n = 4;
   if (wifiSetup) {  // show how to join the setup access point instead
     rows[1] = {"JOIN", SETUP_SSID};
@@ -3418,7 +3426,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-22h"
+#define FW_VER "2026-12-22i"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -3769,6 +3777,15 @@ static void handleRoot() {
   if (wifiSetup) {  // setup access point: go straight to the form
     web.sendHeader("Location", "/wifi", true);
     web.send(302, "text/plain", "");
+    return;
+  }
+  if (linkUp) {  // a Tab5 looks after this CoreS3 now: its page is the one to use
+    web.send(200, "text/html",
+             String(PAGE_HEAD) +
+                 "<h2>Tab5 で操作します</h2><p>この CoreS3 は Tab5 とつながっています。号機の操作は Tab5 のページで行います。</p>"
+                 "<a class=b href='" + tab5Url + "'>Tab5 のページへ（" + tab5Url + "）</a>"
+                 "<p class=s>この CoreS3 の設定・Charger・ログ・SD のページは、Tab5 のページから開けます。</p>"
+                 "<script>setTimeout(function(){location.href='" + tab5Url + "'},1500)</script></body></html>");
     return;
   }
   int i = activeSlot;
@@ -4357,7 +4374,17 @@ static void wifiLoop() {
   static uint32_t mdnsTry = 0;
   if (ws == WL_CONNECTED && !mdnsStarted && millis() - mdnsTry > 10000) {
     mdnsTry = millis();
-    if (MDNS.begin(mdnsName().c_str())) {  // bluetti<N>.local once registered to a Tab5
+    // a name another device already answers to gets "-2", "-3"... (shown on the Wi-Fi page)
+    if (MDNS.begin(("dpc-" + deviceId()).c_str())) {
+      String want = mdnsName(), nm = want;
+      for (int n = 2; n <= 9; n++) {
+        IPAddress ip = MDNS.queryHost(nm.c_str(), 1000);  // blocks the loop a second, once per join
+        if (ip == IPAddress(0, 0, 0, 0) || ip == WiFi.localIP()) break;
+        nm = want + "-" + String(n);
+      }
+      mdns_hostname_set(nm.c_str());
+      mdnsUsed = nm;
+      if (nm != want) evLog("mdns: " + want + ".local is taken, using " + nm + ".local");
       MDNS.addService("http", "tcp", 80);
       MDNS.addServiceTxt("http", "tcp", "dp", "cores3");
       MDNS.addService("dpcores3", "tcp", 80);  // a Tab5 finds its CoreS3s by this and the id
@@ -4365,6 +4392,7 @@ static void wifiLoop() {
       mdnsStarted = true;
     }
   }
+  if (!mdnsStarted) mdnsUsed = "";
   if (ws != lastWifiStatus) {
     wl_status_t was = lastWifiStatus;
     lastWifiStatus = ws;
