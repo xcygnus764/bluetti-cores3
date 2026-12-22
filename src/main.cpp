@@ -3041,9 +3041,10 @@ static void pairAnswer(bool ok) {
     Lock l;
     p = pairPending;
   }
-  String f[4];
+  // DP2\n<tab5>\n<num>\n<key>\n then (from 2026-12-22j) the Tab5's Wi-Fi: ssid1, pass1, ssid2, pass2, pref
+  String f[9];
   int pos = 0;
-  for (int k = 0; k < 4; k++) {
+  for (int k = 0; k < 9; k++) {
     int n = p.indexOf('\n', pos);
     if (n < 0) break;
     f[k] = p.substring(pos, n);
@@ -3065,6 +3066,19 @@ static void pairAnswer(bool ok) {
     flash = "REGISTERED TO TAB5";
     flashUntil = millis() + 4000;
     mdnsRestart = true;  // new name
+    // Once, at pairing: the Tab5's Wi-Fi, so the two share a network (the PC app
+    // collects from both). After this the CoreS3's Wi-Fi is its own again.
+    if (f[4].length() || f[6].length()) {
+      wifiSsid = f[4];
+      wifiPass = f[5];
+      wifiSsid2 = f[6];
+      wifiPass2 = f[7];
+      wifiPref = constrain((int)f[8].toInt(), 0, 3);
+      wifiOn = true;
+      saveWifi();
+      wifiApplyAt = millis() + 4000;  // let the Tab5 read the answer first
+      evLog("pair: Wi-Fi settings copied from the Tab5");
+    }
   } else {
     pairState->setValue("2");
     evLog("pair: refused");
@@ -3241,7 +3255,7 @@ static void renderWifi() {
     } else {
       drawT(pairFrom, 160, 76);
       drawT(uiLang == 0 ? "に登録しますか？" : "wants to add this CoreS3", 160, 108);
-      drawT(uiLang == 0 ? "OK? を押すと登録します" : "Tap OK? to accept", 160, 140);
+      drawT(uiLang == 0 ? "OK? で登録（Wi-Fi 設定も受け取る）" : "OK? adds it (and takes its Wi-Fi)", 160, 140);
     }
   }
 }
@@ -3426,7 +3440,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-22i"
+#define FW_VER "2026-12-22j"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
