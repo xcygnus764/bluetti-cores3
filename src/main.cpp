@@ -2246,8 +2246,8 @@ static void drawMainHeader() {
   if (flash && millis() < flashUntil) {
     msg = flash;
     col = C_RED;
-  } else if (live && S().packTemp > -100) {  // battery temperature next to CONNECTED
-    msg = String(S().packTemp) + "C  " + msg;
+  } else if (live) {  // connected: the green dot says it; only the battery temperature (saves room)
+    msg = S().packTemp > -100 ? String(S().packTemp) + "C" : String("");
   }
   canvas.setFont(&fLbl.font);
   canvas.setTextColor(col);
@@ -3465,7 +3465,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-22n"
+#define FW_VER "2026-12-22p"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -5818,9 +5818,6 @@ static void handleSettingsForm() {
     for (int k = 0; k < 3; k++) h += String("<option value=") + k + (touchHold == k ? " selected" : "") + ">" + tn[k] + "</option>";
   }
   h += "</select>";
-  h += "外気温（天気予報）：郵便番号 7 桁（ハイフンなし、空欄で使わない）<input name=wxzip inputmode=numeric maxlength=7 value='" +
-       htmlEsc(wxZip) + "'>";
-  if (wxTemp10 > -9999) h += "<p class=s>今の外気温：" + String(wxTemp10 / 10.0f, 1) + " ℃</p>";
   h += "<h3>Wi-Fi</h3>ネットワーク名（SSID）<input name=ssid value='" + htmlEsc(wifiSsid) +
        "'>パスワード<input name=pass type=password placeholder='変えない場合は空欄'>"
        "<p class=s>2つめのネットワーク（車の iPhone と家の Wi-Fi など）</p>ネットワーク名 2<input name=ssid2 value='" +
@@ -6876,7 +6873,8 @@ void setup() {
     p.end();
   }
   loadWx();
-  xTaskCreatePinnedToCore(wxTask, "weather", 8192, nullptr, 1, nullptr, 0);
+  // outside temperature: not on the CoreS3 (2026-12-22, the Tab5 shows it); wxTask kept for later
+  (void)wxTask;
   loadWifi();  // Wi-Fi remote: only if a network has been set and switched on
   if (wifiOn && wifiAny()) wifiApply();
 }
