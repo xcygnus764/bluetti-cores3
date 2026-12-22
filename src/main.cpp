@@ -134,6 +134,10 @@ struct Status {
   int cgPortDV[6] = {}, cgPortW[6] = {};
   int cgEnIn = 0, cgEnOut = 0;  // Charger 1 totals, 0.1 kWh
   uint16_t cgEnRaw[4] = {};     // 15553-15556 as read (for the A/B choice on /charger)
+  // cell voltages, read only while someone looks at them (/api/cells, the Tab5's CELL screen)
+  int cellN = 0;
+  int cellMv[16] = {};
+  uint32_t cellAt = 0;  // millis() of the last read, 0 = never
 };
 static const char *flash = nullptr;              // short error shown in the header
 static volatile bool errorSoundPending = false;  // set by the Bluetooth task, played by the UI
@@ -1054,6 +1058,18 @@ static void pollCharger(Link &L) {
 // R10-21 model (plain ASCII), R36 DC in, R37 AC in, R38 AC out, R39 DC out,
 // R43 SOC; R3007 AC on, R3008 DC on. No pack V/A here, so the energy meter
 // counts port watts plus the standby setting.
+static volatile uint32_t cellWantAt[MAX_SLOTS] = {};  // /api/cells asked lately: read the cells too
+static bool cellsWanted(Link &L) {
+  uint32_t w = cellWantAt[(int)(&L - links)];
+  return w && millis() - w < 10000;
+}
+static void takeCells(Link &L, const int *mv, int n) {
+  Lock l;
+  Status &st = L.status;
+  st.cellN = n;
+  for (int i = 0; i < n; i++) st.cellMv[i] = mv[i];
+  st.cellAt = millis() | 1;
+}
 static void pollV1(Link &L) {
   // expansion batteries: the chosen pack must be asserted every poll (R3006);
   // a one-shot write does not stay (as on the Tab5)
@@ -1141,6 +1157,18 @@ static void pollV1(Link &L) {
     st.valid = true;
     requestRender();
   }
+  if (okA && cellsWanted(L) && uxQueueMessagesWaiting(cmdQueue) == 0) {  // R105-120: cell voltages, mV (AC200L / AC300)
+    Bytes cv;
+    if (readRegisters(L, 105, 16, cv)) {
+      int mv[16], n = 0;
+      for (int i = 0; i < 16; i++) {
+        int v = u16(cv, 105, 105 + i);
+        if (v < 2000 || v > 4500) break;
+        mv[n++] = v;
+      }
+      takeCells(L, mv, n);
+    }
+  }
   pollFailed(L, okA);
   if (L.st == Link::Live) setConn(L, okA && okE ? "CONNECTED" : okA ? "READ ERROR" : L.conn);
 }
@@ -1197,6 +1225,25 @@ static void poll(Link &L) {
     }
   }
   watchTick(L);
+  // Per-cell voltages (AORA family) from R6302 on, mV, as on the Tab5: the run of
+  // plausible values, kept only when their sum matches the pack voltage R100.
+  if (okA && cellsWanted(L) && !cmdWaiting()) {
+    Bytes h;
+    if (readRegisters(L, 6300, 18, h)) {
+      int mv[16], n = 0;
+      long sum = 0;
+      for (int i = 0; i < 16; i++) {
+        int v = u16(h, 6300, 6302 + i);
+        if (v < 2000 || v > 4500) break;
+        mv[n++] = v;
+        sum += v;
+      }
+      long pv = u16(a, 100, 100);
+      long lo = sum * 8 / 10, hi = sum * 12 / 10;
+      bool ok = n >= 1 && (pv <= 0 || (pv * 10 >= lo && pv * 10 <= hi) || (pv >= lo && pv <= hi));
+      takeCells(L, mv, ok ? n : 0);
+    }
+  }
 
   {
     Lock l;
@@ -3037,6 +3084,7 @@ static void pairForget() {  // back on its own
 }
 
 static String unitsJson();
+static String cellsJson(int i);
 static String setOutput(int i, bool ac, int target, bool confirmed);
 static String statusJson(int i);
 static String hmac16(const String &key, const String &msg) {
@@ -3072,6 +3120,7 @@ static String apiCall(const String &path) {
   }
   if (route == "/api/units") return unitsJson();
   if (route == "/api/status") return statusJson(slot);
+  if (route == "/api/cells") return cellsJson(slot);
   if (route == "/api/ac" || route == "/api/dc") {
     if (slot < 0) return "unknown unit";
     return setOutput(slot, route == "/api/ac", qArg(q, "on").toInt() ? 1 : 0, qArg(q, "confirm") == "1");
@@ -3362,7 +3411,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-22e"
+#define FW_VER "2026-12-22f"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -4041,6 +4090,18 @@ static void handleApiCsv() {
   f.close();
   web.sendContent("");
 }
+static String cellsJson(int i) {  // asks for the cells for the next 10 s; answers the last ones read
+  if (i < 0) return "{\"ok\":false}";
+  cellWantAt[i] = millis() | 1;
+  Lock l;
+  const Status &st = links[i].status;
+  String j = "{\"ok\":true,\"st\":" + String(i + 1) + ",\"age\":" +
+             String(st.cellAt ? (long)(millis() - st.cellAt) : -1L) + ",\"packV\":" + String(st.packV100) +
+             ",\"packI\":" + String(st.packI) + ",\"temp\":" + String(st.packTemp) + ",\"chg\":" +
+             String(st.chgState) + ",\"mv\":[";
+  for (int k = 0; k < st.cellN; k++) j += String(k ? "," : "") + String(st.cellMv[k]);
+  return j + "]}";
+}
 static String unitsJson() {
   String j = "{\"device\":\"cores3\",\"id\":\"" + deviceId() + "\",\"version\":" + jsonQ(FW_VER) + ",\"units\":[";
   bool first = true;
@@ -4171,6 +4232,10 @@ static void webBegin() {
   web.on("/api/days", HTTP_GET, handleApiDays);
   web.on("/api/csv", HTTP_GET, handleApiCsv);
   web.on("/api/units", HTTP_GET, handleApiUnits);
+  web.on("/api/cells", HTTP_GET, [] {
+    int i = webSlot();
+    apiJson(cellsJson(i >= 0 ? i : -1));
+  });
   sdWebRoutes();
   web.onNotFound([] { webText(404, "not found"); });
   web.begin();
