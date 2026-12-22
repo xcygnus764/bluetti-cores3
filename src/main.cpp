@@ -2895,15 +2895,22 @@ static void pairStop() {
   pairPhase = 0;
   requestRender();
 }
+// The GATT service must exist before any link is up: NimBLE rebuilds its GATT
+// table when a server starts, and aborts (restart) if that happens while
+// stations are connected. So it is made once at boot, right after init.
+static void pairSetup() {
+  pairSrv = NimBLEDevice::createServer();
+  pairSrv->advertiseOnDisconnect(false);  // advertising only while the Wi-Fi page asks for it
+  NimBLEService *svc = pairSrv->createService(PAIR_SVC);
+  NimBLECharacteristic *d = svc->createCharacteristic(PAIR_DATA, NIMBLE_PROPERTY::WRITE);
+  d->setCallbacks(new PairCb());
+  pairState = svc->createCharacteristic(PAIR_STATE, NIMBLE_PROPERTY::READ);
+  pairState->setValue("0");
+  svc->start();
+  pairSrv->start();
+}
 static void pairStart() {
-  if (!pairSrv) {
-    pairSrv = NimBLEDevice::createServer();
-    NimBLEService *svc = pairSrv->createService(PAIR_SVC);
-    NimBLECharacteristic *d = svc->createCharacteristic(PAIR_DATA, NIMBLE_PROPERTY::WRITE);
-    d->setCallbacks(new PairCb());
-    pairState = svc->createCharacteristic(PAIR_STATE, NIMBLE_PROPERTY::READ);
-    svc->start();
-  }
+  if (!pairSrv) return;
   pairState->setValue("0");
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
   adv->addServiceUUID(PAIR_SVC);
@@ -6329,6 +6336,7 @@ void setup() {
   cmdQueue = xQueueCreate(8, sizeof(Cmd));
   NimBLEDevice::init("");
   NimBLEDevice::setMTU(517);
+  pairSetup();  // the Tab5 pairing service (advertised only from the Wi-Fi page)
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
   NimBLEScan *scan = NimBLEDevice::getScan();
   scan->setAdvertisedDeviceCallbacks(&scanCB, true);
