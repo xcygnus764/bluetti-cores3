@@ -1874,7 +1874,7 @@ static const char *const JA[][2] = {
     {"CONNECTED", "接続中"}, {"CONNECTING", "接続中…"}, {"CONNECTING...", "接続中…"}, {"SEARCHING", "検索中"},
     {"RECONNECTING", "再接続中"}, {"READ ERROR", "読み取りエラー"}, {"NOT CONNECTED", "未接続"}, {"BUSY?", "使用中?"},
     {"PAIRING", "ペアリング中"}, {"OFF", "オフ"}, {"ON", "オン"}, {"BACK", "戻る"}, {"DONE", "完了"},
-    {"REGISTERED", "登録済み"}, {"NEARBY", "近くの号機"}, {"WIFI ON", "Wi-Fi オン"}, {"WIFI OFF", "Wi-Fi オフ"},
+    {"REGISTERED", "登録"}, {"EMPTY  (tap to add)", "空き（タップで追加）"}, {"+ ADD", "+ 追加"}, {"DEL", "削除"}, {"NEARBY", "近くの号機"}, {"WIFI ON", "Wi-Fi オン"}, {"WIFI OFF", "Wi-Fi オフ"},
     {"SETUP", "設定"}, {"STOP SETUP", "設定終了"}, {"SETUP MODE", "設定モード"}, {"STATUS", "状態"},
     {"NETWORK", "ネットワーク"}, {"ADDRESS", "アドレス"}, {"NAME", "名前"}, {"JOIN", "接続先"},
     {"PASSWORD", "パスワード"}, {"OPEN", "開く"}, {"NOT SET", "未設定"}, {"SD CARD", "SDカード"},
