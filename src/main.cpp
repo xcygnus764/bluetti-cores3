@@ -1926,6 +1926,18 @@ static void drawT(const String &s0, int x, int y) {
   canvas.setFont(was);
 }
 static void drawT(const char *s, int x, int y) { drawT(String(s), x, y); }
+static int textWidthT(const String &s0) {  // width as drawT will draw it
+  String s = tr(s0);
+  bool ascii = true;
+  for (size_t i = 0; i < s.length() && ascii; i++) ascii = (unsigned char)s[i] < 0x80;
+  if (ascii) return canvas.textWidth(s);
+  const lgfx::IFont *was = canvas.getFont();
+  int h = canvas.fontHeight();
+  canvas.setFont(h <= 18 ? &fonts::lgfxJapanGothicP_16 : h <= 23 ? &fonts::lgfxJapanGothicP_20 : &fonts::lgfxJapanGothicP_24);
+  int w = canvas.textWidth(s);
+  canvas.setFont(was);
+  return w;
+}
 
 static bool screenOn = true;
 
@@ -1941,6 +1953,43 @@ struct SmoothFont {
 static SmoothFont fSoc, fPct, fVal, fBtn, fHdr, fLbl, fClk, fName;
 
 static uint16_t C_BG, C_CARD, C_LINE, C_TEXT, C_SUB, C_GREEN, C_AMBER, C_RED, C_BLUE, C_OFF, C_SKY, C_VIOLET;
+// Screen colours, as on the Tab5: 0 standard, 1 bright text (daylight), 2 light (white background)
+static int uiLook = 0;
+static volatile int wxTemp10 = -9999;  // outside temperature, 0.1 C; -9999 = none yet (weather, below)
+static volatile uint32_t wxAt = 0;     // millis of the last weather reading
+static void applyLook() {
+  auto c = [](int r, int g, int b) { return M5.Display.color565(r, g, b); };
+  C_BG = c(16, 20, 24);
+  C_CARD = c(30, 36, 44);
+  C_LINE = c(48, 56, 66);
+  C_TEXT = c(232, 237, 242);
+  C_SUB = c(138, 150, 163);
+  C_GREEN = c(60, 207, 122);
+  C_SKY = c(90, 180, 255);
+  C_VIOLET = c(185, 145, 255);
+  C_AMBER = c(242, 179, 61);
+  C_RED = c(239, 91, 91);
+  C_BLUE = c(40, 100, 170);
+  C_OFF = c(58, 66, 78);
+  if (uiLook == 1) {  // brighter greys and borders
+    C_TEXT = c(250, 252, 255);
+    C_SUB = c(190, 200, 210);
+    C_LINE = c(78, 88, 100);
+    C_OFF = c(70, 80, 94);
+  } else if (uiLook == 2) {  // white background, dark text
+    C_BG = c(240, 243, 246);
+    C_CARD = c(255, 255, 255);
+    C_LINE = c(200, 206, 214);
+    C_TEXT = c(22, 26, 30);
+    C_SUB = c(88, 98, 110);
+    C_OFF = c(206, 212, 220);
+    C_GREEN = c(22, 150, 82);
+    C_AMBER = c(205, 125, 0);
+    C_RED = c(205, 45, 45);
+    C_SKY = c(25, 110, 200);
+    C_VIOLET = c(120, 80, 200);
+  }
+}
 
 struct Rect {
   int x, y, w, h;
@@ -2143,7 +2192,13 @@ static void drawMainHeader() {
   canvas.setTextColor(col);
   canvas.setTextDatum(textdatum_t::middle_right);
   drawT(msg, 250, 16);
-  int dotX = 250 - canvas.textWidth(msg) - 8;
+  int dotX = 250 - textWidthT(msg) - 8;
+  if (wxTemp10 > -9999 && millis() - wxAt < 60 * 60000UL) {  // outside temperature (weather), left of the dots
+    canvas.setTextColor(C_SUB);
+    String ot = (uiLang == 0 ? "外" : "OUT ") + String(wxTemp10 / 10.0f, 0) + "C";
+    int wxX = dotX - ((wifiOn || wifiSetup) ? 30 : 10);
+    drawT(ot, wxX, 16);
+  }
   canvas.fillCircle(dotX, 16, 3, col);  // Bluetooth link
 
   // Wi-Fi fan to the left of the Bluetooth dot: green = connected,
@@ -3627,6 +3682,95 @@ static void handleApiUnits() {
   apiJson(j + "]}");
 }
 
+
+// ---- outside temperature from the weather (Open-Meteo), as on the Tab5 ----
+// Home set by postal code (/settings); the place comes from HeartRails Geo once,
+// the temperature every 15 minutes, in its own task (no pause on the screen).
+static String wxZip;                 // 7 digits, no hyphen
+static float wxLat = 0, wxLon = 0;   // from the postal code (saved)
+static volatile bool wxKick = false;
+static void loadWx() {
+  Preferences p;
+  p.begin("wx", true);
+  wxZip = p.getString("zip", "");
+  wxLat = p.getFloat("lat", 0);
+  wxLon = p.getFloat("lon", 0);
+  p.end();
+}
+static void saveWx() {
+  Preferences p;
+  p.begin("wx", false);
+  p.putString("zip", wxZip);
+  p.putFloat("lat", wxLat);
+  p.putFloat("lon", wxLon);
+  p.end();
+  sdSettingsDirty = true;
+}
+static bool httpsGet(const String &url, String &out) {
+  esp_http_client_config_t cfg = {};
+  cfg.url = url.c_str();
+  cfg.timeout_ms = 15000;
+  cfg.crt_bundle_attach = esp_crt_bundle_attach;
+  esp_http_client_handle_t c = esp_http_client_init(&cfg);
+  if (!c) return false;
+  bool ok = false;
+  if (esp_http_client_open(c, 0) == ESP_OK && esp_http_client_fetch_headers(c) >= 0 &&
+      esp_http_client_get_status_code(c) == 200) {
+    char buf[512];
+    int n;
+    out = "";
+    while ((n = esp_http_client_read(c, buf, sizeof(buf) - 1)) > 0 && out.length() < 8192) {
+      buf[n] = 0;
+      out += buf;
+    }
+    ok = out.length() > 0;
+  }
+  esp_http_client_cleanup(c);
+  return ok;
+}
+static bool jsonNum(const String &j, const char *key, float &v, int from = 0) {
+  int k = j.indexOf(String("\"") + key + "\"", from);
+  if (k < 0) return false;
+  k = j.indexOf(':', k);
+  if (k < 0) return false;
+  k++;
+  while (k < (int)j.length() && (j[k] == ' ' || j[k] == '"')) k++;
+  v = j.substring(k).toFloat();
+  return true;
+}
+static void wxTask(void *) {
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(5000));
+    if (!wifiConnected() || wxZip.length() != 7) continue;
+    if (!wxKick && wxAt && millis() - wxAt < 15 * 60000UL) continue;
+    if (!wxKick && !wxAt && millis() < 20000) continue;  // let Wi-Fi settle after boot
+    wxKick = false;
+    String j;
+    if (wxLat == 0 && wxLon == 0) {  // the place for this postal code (once)
+      float x, y;
+      if (httpsGet("https://geoapi.heartrails.com/api/json?method=searchByPostal&postal=" + wxZip, j) &&
+          jsonNum(j, "x", x) && jsonNum(j, "y", y)) {
+        wxLon = x;
+        wxLat = y;
+        saveWx();
+      } else {
+        evLog("weather: postal code not found");
+        wxAt = millis();  // try again in 15 min
+        continue;
+      }
+    }
+    char url[160];
+    snprintf(url, sizeof url, "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f&current=temperature_2m", wxLat,
+             wxLon);
+    float t;
+    if (httpsGet(url, j) && jsonNum(j, "temperature_2m", t, j.indexOf("\"current\""))) {
+      wxTemp10 = (int)lroundf(t * 10);
+      requestRender();
+    }
+    wxAt = millis();
+  }
+}
+
 static void sdWebRoutes();
 
 static void webBegin() {
@@ -4415,6 +4559,8 @@ static String settingsText() {
   s += "bright=" + String((int)brightMode) + "\n";
   s += "ui.lang=" + String(uiLang) + "\n";
   s += "ui.touch=" + String(touchHold) + "\n";
+  s += "ui.look=" + String(uiLook) + "\n";
+  if (wxZip.length()) s += "weather.zip=" + wxZip + "\n";
   s += "wifi.ssid=" + wifiSsid + "\n";
   s += "wifi.pass=" + wifiPass + "\n";
   s += "wifi.on=" + String(wifiOn ? 1 : 0) + "\n";
@@ -4504,11 +4650,19 @@ static bool sdRestore() {
   saveBrightMode();
   uiLang = kvGet(kv, "ui.lang", "0").toInt() ? 1 : 0;
   touchHold = constrain((int)kvGet(kv, "ui.touch", "0").toInt(), 0, 2);
+  uiLook = constrain((int)kvGet(kv, "ui.look", "0").toInt(), 0, 2);
+  applyLook();
+  if (kvGet(kv, "weather.zip").length() == 7 && kvGet(kv, "weather.zip") != wxZip) {
+    wxZip = kvGet(kv, "weather.zip");
+    wxLat = wxLon = 0;
+    saveWx();
+  }
   {
     Preferences p;
     p.begin("ui", false);
     p.putUChar("lang", uiLang);
     p.putUChar("touch", touchHold);
+    p.putUChar("look", uiLook);
     p.end();
   }
   if (kvGet(kv, "wifi.ssid").length() || kvGet(kv, "wifi.ssid2").length()) {
@@ -4987,12 +5141,21 @@ static void handleSettingsForm() {
   if (lightOk) h += "<p class=s>今の周りの明るさ（センサー値）：" + String(lightRaw) + "　画面：" + String(brightNow) + " / 255</p>";
   h += "<h3>画面</h3>表示の言語<select name=lang><option value=0" + String(uiLang == 0 ? " selected" : "") +
        ">日本語</option><option value=1" + String(uiLang == 1 ? " selected" : "") + ">English</option></select>";
+  h += "画面の色<select name=look>";
+  {
+    const char *ln[3] = {"標準", "くっきり文字（明るい場所）", "白背景（昼間・窓辺）"};
+    for (int k = 0; k < 3; k++) h += String("<option value=") + k + (uiLook == k ? " selected" : "") + ">" + ln[k] + "</option>";
+  }
+  h += "</select>";
   h += "タッチの感度<select name=touch>";
   {
     const char *tn[3] = {"標準", "低め（短く触れただけでは反応しない）", "もっと低く"};
     for (int k = 0; k < 3; k++) h += String("<option value=") + k + (touchHold == k ? " selected" : "") + ">" + tn[k] + "</option>";
   }
   h += "</select>";
+  h += "外気温（天気予報）：郵便番号 7 桁（ハイフンなし、空欄で使わない）<input name=wxzip inputmode=numeric maxlength=7 value='" +
+       htmlEsc(wxZip) + "'>";
+  if (wxTemp10 > -9999) h += "<p class=s>今の外気温：" + String(wxTemp10 / 10.0f, 1) + " ℃</p>";
   h += "<h3>Wi-Fi</h3>ネットワーク名（SSID）<input name=ssid value='" + htmlEsc(wifiSsid) +
        "'>パスワード<input name=pass type=password placeholder='変えない場合は空欄'>"
        "<p class=s>2つめのネットワーク（車の iPhone と家の Wi-Fi など）</p>ネットワーク名 2<input name=ssid2 value='" +
@@ -5040,13 +5203,31 @@ static void handleSettingsSave() {
     brightMode = constrain((int)web.arg("bright").toInt(), 0, BR_COUNT - 1);
     saveBrightMode();
   }
+  if (web.hasArg("wxzip")) {
+    String z = web.arg("wxzip");
+    z.trim();
+    z.replace("-", "");
+    bool ok = z.length() == 7;
+    for (size_t i = 0; ok && i < 7; i++) ok = isdigit((unsigned char)z[i]);
+    if (!ok) z = "";
+    if (z != wxZip) {
+      wxZip = z;
+      wxLat = wxLon = 0;  // look the place up again
+      wxTemp10 = -9999;
+      saveWx();
+      wxKick = true;
+    }
+  }
   if (web.hasArg("lang") || web.hasArg("touch")) {
     uiLang = web.arg("lang").toInt() ? 1 : 0;
     touchHold = constrain((int)web.arg("touch").toInt(), 0, 2);
+    uiLook = constrain((int)web.arg("look").toInt(), 0, 2);
+    applyLook();
     Preferences p;
     p.begin("ui", false);
     p.putUChar("lang", uiLang);
     p.putUChar("touch", touchHold);
+    p.putUChar("look", uiLook);
     p.end();
     sdSettingsDirty = true;
   }
@@ -5977,18 +6158,7 @@ void setup() {
   for (int i = 0; i < MAX_SLOTS; i++)  // rated capacity: always from the model (no manual value)
     capWh[i] = capDefaultFor(slots[i].name);
 
-  C_BG = M5.Display.color565(16, 20, 24);
-  C_CARD = M5.Display.color565(30, 36, 44);
-  C_LINE = M5.Display.color565(48, 56, 66);
-  C_TEXT = M5.Display.color565(232, 237, 242);
-  C_SUB = M5.Display.color565(138, 150, 163);
-  C_GREEN = M5.Display.color565(60, 207, 122);
-  C_SKY = M5.Display.color565(90, 180, 255);
-  C_VIOLET = M5.Display.color565(185, 145, 255);
-  C_AMBER = M5.Display.color565(242, 179, 61);
-  C_RED = M5.Display.color565(239, 91, 91);
-  C_BLUE = M5.Display.color565(40, 100, 170);
-  C_OFF = M5.Display.color565(58, 66, 78);
+  applyLook();
   canvas.setPsram(true);
   canvas.setColorDepth(16);
   canvas.createSprite(SCR_W, SCR_H);
@@ -6027,8 +6197,12 @@ void setup() {
     p.begin("ui", true);
     uiLang = p.getUChar("lang", 0) ? 1 : 0;
     touchHold = constrain((int)p.getUChar("touch", 0), 0, 2);
+    uiLook = constrain((int)p.getUChar("look", 0), 0, 2);
     p.end();
+    applyLook();
   }
+  loadWx();
+  xTaskCreatePinnedToCore(wxTask, "weather", 8192, nullptr, 1, nullptr, 0);
   loadWifi();  // Wi-Fi remote: only if a network has been set and switched on
   if (wifiOn && wifiAny()) wifiApply();
 }
