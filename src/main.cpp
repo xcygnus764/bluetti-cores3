@@ -3103,6 +3103,7 @@ static void pairForget() {  // back on its own
 static String unitsJson();
 static String cellsJson(int i);
 static String unitJson(int i);
+static String bucketsJson(int slot, int p, int y, int m, int d);
 static String setLed(int i, int mode);
 static String setOutput(int i, bool ac, int target, bool confirmed);
 static String statusJson(int i);
@@ -3141,6 +3142,8 @@ static String apiCall(const String &path) {
   if (route == "/api/status") return statusJson(slot);
   if (route == "/api/cells") return cellsJson(slot);
   if (route == "/api/unit") return unitJson(slot);
+  if (route == "/api/buckets")
+    return bucketsJson(slot, qArg(q, "p").toInt(), qArg(q, "y").toInt(), qArg(q, "m").toInt(), qArg(q, "d").toInt());
   if (route == "/api/tab5") {  // the Tab5 says where its page is (its name may not be bluetti.local)
     String u = qArg(q, "url");
     if (u.startsWith("http://") && u.length() < 64) tab5Url = u;
@@ -3440,7 +3443,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-22k"
+#define FW_VER "2026-12-22l"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -4100,6 +4103,83 @@ static void handleApiDays() {
     j += String(i ? "," : "") + "{\"d\":\"" + days[i].first + "\",\"size\":" + String((unsigned long)days[i].second) + "}";
   apiJson(j + "]}");
 }
+// ---- the Tab5's STATS graphs for one of this CoreS3's units ----
+// p 0: a day by hour (24), 1: a month by day (31), 2: a year by month (12), from
+// the day files. Energy (Wh), average SOC / IN / OUT watts per bucket (soc -1 =
+// no data), and the period's highest per-minute IN / OUT and lowest SOC.
+struct BAcc {
+  double in = 0, out = 0, soc = 0, inW = 0, outW = 0;
+  long n = 0;
+};
+static void bucketsFile(const String &path, int unit, BAcc *a, int nb, int fixedBin, int &pkIn, int &pkOut, int &minSoc) {
+  File f = SD.open(path.c_str(), FILE_READ);
+  if (!f) return;
+  static char buf[2048];
+  char line[200];
+  int ln = 0, k;
+  while ((k = f.read((uint8_t *)buf, sizeof(buf))) > 0) {
+    for (int i = 0; i < k; i++) {
+      char c = buf[i];
+      if (c != '\n') {
+        if (ln < (int)sizeof(line) - 1) line[ln++] = c;
+        continue;
+      }
+      line[ln] = 0;
+      ln = 0;
+      int hh, u, soc, ai, di, ao, dd;
+      if (sscanf(line, "%*d-%*d-%*d %d:%*d:%*d,%d,%*[^,],%d,%d,%d,%d,%d", &hh, &u, &soc, &ai, &di, &ao, &dd) != 7 ||
+          u != unit)
+        continue;
+      int b = fixedBin >= 0 ? fixedBin : hh;
+      if (b < 0 || b >= nb) continue;
+      int in = max(0, ai) + max(0, di), out = max(0, ao) + max(0, dd);
+      a[b].in += in / 60.0;
+      a[b].out += out / 60.0;
+      a[b].inW += in;
+      a[b].outW += out;
+      a[b].soc += soc;
+      a[b].n++;
+      pkIn = max(pkIn, in);
+      pkOut = max(pkOut, out);
+      if (soc >= 0 && soc <= 100 && (minSoc < 0 || soc < minSoc)) minSoc = soc;
+    }
+    esp_task_wdt_reset();
+  }
+  f.close();
+}
+static String bucketsJson(int slot, int p, int y, int m, int d) {
+  if (slot < 0 || !sdOk || p < 0 || p > 2 || y < 2000 || y > 2100) return "{\"ok\":false}";
+  int nb = p == 0 ? 24 : p == 1 ? 31 : 12;
+  static BAcc a[31];
+  for (int i = 0; i < 31; i++) a[i] = BAcc();
+  int pkIn = 0, pkOut = 0, minSoc = -1;
+  char path[48];
+  if (p == 0) {
+    snprintf(path, sizeof path, "/bluetti/data/%04d/%02d/%04d%02d%02d.csv", y, m, y, m, d);
+    bucketsFile(path, slot + 1, a, nb, -1, pkIn, pkOut, minSoc);
+  } else {
+    for (int mo = (p == 1 ? m : 1); mo <= (p == 1 ? m : 12); mo++)
+      for (int dd = 1; dd <= 31; dd++) {
+        snprintf(path, sizeof path, "/bluetti/data/%04d/%02d/%04d%02d%02d.csv", y, mo, y, mo, dd);
+        if (!SD.exists(path)) continue;
+        bucketsFile(path, slot + 1, a, nb, p == 1 ? dd - 1 : mo - 1, pkIn, pkOut, minSoc);
+      }
+  }
+  String j = "{\"ok\":true,\"st\":" + String(slot + 1) + ",\"p\":" + String(p) + ",\"n\":" + String(nb) +
+             ",\"pkIn\":" + String(pkIn) + ",\"pkOut\":" + String(pkOut) + ",\"minSoc\":" + String(minSoc);
+  const char *names[5] = {"in", "out", "soc", "inW", "outW"};
+  for (int f = 0; f < 5; f++) {
+    j += String(",\"") + names[f] + "\":[";
+    for (int i = 0; i < nb; i++) {
+      double v = f == 0 ? a[i].in : f == 1 ? a[i].out
+                 : a[i].n == 0 ? (f == 2 ? -1 : 0)
+                 : (f == 2 ? a[i].soc : f == 3 ? a[i].inW : a[i].outW) / a[i].n;
+      j += String(i ? "," : "") + String(v, 1);
+    }
+    j += "]";
+  }
+  return j + "}";
+}
 static void handleApiCsv() {
   String d = web.arg("d");
   bool ok = d.length() == 8;
@@ -4300,6 +4380,10 @@ static void webBegin() {
   web.on("/api/days", HTTP_GET, handleApiDays);
   web.on("/api/csv", HTTP_GET, handleApiCsv);
   web.on("/api/units", HTTP_GET, handleApiUnits);
+  web.on("/api/buckets", HTTP_GET, [] {
+    int i = webSlot();
+    apiJson(bucketsJson(i >= 0 ? i : -1, web.arg("p").toInt(), web.arg("y").toInt(), web.arg("m").toInt(), web.arg("d").toInt()));
+  });
   web.on("/api/unit", HTTP_GET, [] {
     int i = webSlot();
     apiJson(unitJson(i >= 0 ? i : -1));
