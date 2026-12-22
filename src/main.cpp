@@ -3085,6 +3085,8 @@ static void pairForget() {  // back on its own
 
 static String unitsJson();
 static String cellsJson(int i);
+static String unitJson(int i);
+static String setLed(int i, int mode);
 static String setOutput(int i, bool ac, int target, bool confirmed);
 static String statusJson(int i);
 static String hmac16(const String &key, const String &msg) {
@@ -3121,6 +3123,11 @@ static String apiCall(const String &path) {
   if (route == "/api/units") return unitsJson();
   if (route == "/api/status") return statusJson(slot);
   if (route == "/api/cells") return cellsJson(slot);
+  if (route == "/api/unit") return unitJson(slot);
+  if (route == "/api/led") {
+    if (slot < 0) return "unknown unit";
+    return setLed(slot, constrain((int)qArg(q, "m").toInt(), 0, 3));
+  }
   if (route == "/api/ac" || route == "/api/dc") {
     if (slot < 0) return "unknown unit";
     return setOutput(slot, route == "/api/ac", qArg(q, "on").toInt() ? 1 : 0, qArg(q, "confirm") == "1");
@@ -3411,7 +3418,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-22f"
+#define FW_VER "2026-12-22g"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -4102,6 +4109,33 @@ static String cellsJson(int i) {  // asks for the cells for the next 10 s; answe
   for (int k = 0; k < st.cellN; k++) j += String(k ? "," : "") + String(st.cellMv[k]);
   return j + "]}";
 }
+struct TimeLeft;
+static TimeLeft timeLeft(int i);
+// everything the Tab5's single-unit screen shows, for one unit
+static String unitJson(int i) {
+  if (i < 0) return "{\"ok\":false}";
+  TimeLeft t = timeLeft(i);
+  Lock l;
+  Link &L = links[i];
+  const Status &st = L.status;
+  const Energy &E = L.energy;
+  uint32_t now = millis();
+  char b[640];
+  snprintf(b, sizeof b,
+           "{\"ok\":true,\"st\":%d,\"model\":\"%s\",\"connected\":%s,\"soc\":%d,\"temp\":%d,"
+           "\"acIn\":%d,\"acOut\":%d,\"dcIn\":%d,\"dcOut\":%d,\"ac\":%d,\"dc\":%d,\"hasLed\":%d,\"led\":%d,"
+           "\"remWh\":%d,\"calcPct10\":%d,\"hourIn\":%d,\"hourOut\":%d,\"totIn\":%d,\"totOut\":%d,"
+           "\"packV\":%d,\"packI\":%d,\"chg\":%d,\"capWh\":%lu,"
+           "\"tlOk\":%d,\"tlSt\":%d,\"tlChg\":%d,\"tlIdle\":%d,\"tlMin\":%d}",
+           i + 1, deviceLabel(slots[i]).c_str(), L.st == Link::Live ? "true" : "false", st.soc, st.packTemp,
+           st.acIn, st.acOut, st.dcIn, st.dcOut, st.acOn, st.dcOn, st.hasLed ? 1 : 0, st.ledMode,
+           E.remValid ? (int)(E.remWh + 0.5f) : -1,
+           (E.remValid && capWh[i]) ? (int)(E.remWh * 1000.0f / capWh[i] + 0.5f) : -1,
+           (int)(E.hourIn(now) + 0.5f), (int)(E.hourOut(now) + 0.5f), (int)(E.inWh + 0.5f), (int)(E.outWh + 0.5f),
+           st.packV100, st.packI, st.chgState, (unsigned long)capWh[i],
+           t.ok, t.station, t.charging, t.idle, (int)(t.hours * 60.0f + 0.5f));
+  return b;
+}
 static String unitsJson() {
   String j = "{\"device\":\"cores3\",\"id\":\"" + deviceId() + "\",\"version\":" + jsonQ(FW_VER) + ",\"units\":[";
   bool first = true;
@@ -4232,6 +4266,10 @@ static void webBegin() {
   web.on("/api/days", HTTP_GET, handleApiDays);
   web.on("/api/csv", HTTP_GET, handleApiCsv);
   web.on("/api/units", HTTP_GET, handleApiUnits);
+  web.on("/api/unit", HTTP_GET, [] {
+    int i = webSlot();
+    apiJson(unitJson(i >= 0 ? i : -1));
+  });
   web.on("/api/cells", HTTP_GET, [] {
     int i = webSlot();
     apiJson(cellsJson(i >= 0 ? i : -1));
