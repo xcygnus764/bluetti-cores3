@@ -2858,6 +2858,7 @@ static void renderNearby() {
 
 // Wi-Fi page: state, address, setup access point, on/off
 static const Rect R_SD_BTN = {164, 4, 76, 28};  // Wi-Fi page: SD card page
+static const Rect R_TOUCH_BTN = {84, 4, 76, 28};  // Wi-Fi page: touch position adjustment
 
 static uint32_t wifiApplyAt = 0;  // apply new settings a moment after answering the form
 // ---- sharing the Tab5's Wi-Fi: pairing over Bluetooth ----
@@ -3038,7 +3039,7 @@ static void renderWifi() {
 }
 
 // ---- touch position adjustment (Wi-Fi page > TOUCH) ----
-static const Rect R_TOUCH_BTN = {84, 4, 76, 28};
+static void sndTap();
 static int calStep = 0;  // 0 off, 1..3 cross being shown, 4 done
 static int calSumX = 0, calSumY = 0;
 static const int CAL_PTS[3][2] = {{60, 90}, {260, 90}, {160, 190}};
