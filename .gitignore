@@ -1,5 +1,5 @@
 .pio/
 logs/
 .vscode/
-bluetti-cores3-merged.bin
+/bluetti-cores3-merged.bin
 src/secret_webhook.h
