@@ -3440,7 +3440,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-22j"
+#define FW_VER "2026-12-22k"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -4168,7 +4168,10 @@ static String unitJson(int i) {
   return b;
 }
 static String unitsJson() {
-  String j = "{\"device\":\"cores3\",\"id\":\"" + deviceId() + "\",\"version\":" + jsonQ(FW_VER) + ",\"units\":[";
+  // its own address on its Wi-Fi: the Tab5 links to its pages and the PC app collects from it
+  String ip = wifiConnected() ? WiFi.localIP().toString() : String("");
+  String j = "{\"device\":\"cores3\",\"id\":\"" + deviceId() + "\",\"version\":" + jsonQ(FW_VER) +
+             ",\"ip\":\"" + ip + "\",\"host\":\"" + mdnsUsed + "\",\"units\":[";
   bool first = true;
   for (int i = 0; i < MAX_SLOTS; i++) {
     bool valid;
