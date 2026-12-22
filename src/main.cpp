@@ -154,12 +154,12 @@ struct Device {
 static std::vector<Device> found;  // everything seen while scanning (no limit)
 static Preferences prefs;
 
-// ---- registered stations: slots No.1-No.9 (index 0-8), kept in flash ----
+// ---- registered stations: slots No.1-No.8 (index 0-7), kept in flash ----
 // MAX_SLOTS is what the firmware can hold; slotLimit (set on the REGISTERED
 // page, saved) is how many the user lets it register and connect at once.
-// 9 = the ESP32-S3 controller's 10 activities minus the scan; measured on a
-// CoreS3: 9 units held, the 10th refused with HCI 0x07 (memory capacity exceeded).
-static const int MAX_SLOTS = 9;
+// The controller holds 9 links (its 10 activities minus the scan; measured: the
+// 10th refused with HCI 0x07). One is kept for the Tab5 link, so 8 units.
+static const int MAX_SLOTS = 8;
 static int slotLimit = MAX_SLOTS;
 extern int cg1Type;  // Charger 1 reading choices (below)
 static Device slots[MAX_SLOTS];
@@ -3418,7 +3418,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-22g"
+#define FW_VER "2026-12-22h"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
