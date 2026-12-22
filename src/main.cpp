@@ -3465,7 +3465,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-23a"
+#define FW_VER "2026-12-23b"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -5243,6 +5243,8 @@ static String settingsText() {
   s += "ui.touch=" + String(touchHold) + "\n";
   s += "ui.look=" + String(uiLook) + "\n";
   s += "ui.vol=" + String(sndVol) + "\n";
+  s += "log.nick=" + logNick + "\n";          // the name the logs are sent under
+  s += "log.auto=" + String(logAuto ? 1 : 0) + "\n";
   if (wxZip.length()) s += "weather.zip=" + wxZip + "\n";
   s += "wifi.ssid=" + wifiSsid + "\n";
   s += "wifi.pass=" + wifiPass + "\n";
@@ -5338,6 +5340,13 @@ static bool sdRestore() {
   sndVol = constrain((int)kvGet(kv, "ui.vol", "5").toInt(), 0, 10);
   applyVol();
   saveVol();
+  if (kvGet(kv, "log.auto").length()) {  // backups from before 2026-12-23b have no log lines: keep what is set
+    String nk = kvGet(kv, "log.nick");
+    nk.trim();
+    logNick = nk.substring(0, 20);
+    logAuto = kvGet(kv, "log.auto", "0").toInt() != 0;
+    saveLogPrefs();
+  }
   if (kvGet(kv, "weather.zip").length() == 7 && kvGet(kv, "weather.zip") != wxZip) {
     wxZip = kvGet(kv, "weather.zip");
     wxLat = wxLon = 0;
