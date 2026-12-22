@@ -1863,6 +1863,70 @@ static void keyTask(void *) {
 
 // ================= UI (loop, core 1) =================
 static M5Canvas canvas(&M5.Display);
+// ---- Japanese screen (default) with an English choice, as on the Tab5 ----
+// Every screen text goes through drawT(): the English word is looked up and,
+// when it has Japanese, drawn in a Japanese font of about the same height.
+static int uiLang = 0;  // 0 Japanese, 1 English (saved, /settings)
+// Touch sensitivity, as on the Tab5: a touch counts once held this long (0 / 60 / 120 ms)
+static int touchHold = 0;
+static const int TOUCH_HOLD_MS[3] = {0, 60, 120};
+static const char *const JA[][2] = {
+    {"CONNECTED", "接続中"}, {"CONNECTING", "接続中…"}, {"CONNECTING...", "接続中…"}, {"SEARCHING", "検索中"},
+    {"RECONNECTING", "再接続中"}, {"READ ERROR", "読み取りエラー"}, {"NOT CONNECTED", "未接続"}, {"BUSY?", "使用中?"},
+    {"PAIRING", "ペアリング中"}, {"OFF", "オフ"}, {"ON", "オン"}, {"BACK", "戻る"}, {"DONE", "完了"},
+    {"REGISTERED", "登録済み"}, {"NEARBY", "近くの号機"}, {"WIFI ON", "Wi-Fi オン"}, {"WIFI OFF", "Wi-Fi オフ"},
+    {"SETUP", "設定"}, {"STOP SETUP", "設定終了"}, {"SETUP MODE", "設定モード"}, {"STATUS", "状態"},
+    {"NETWORK", "ネットワーク"}, {"ADDRESS", "アドレス"}, {"NAME", "名前"}, {"JOIN", "接続先"},
+    {"PASSWORD", "パスワード"}, {"OPEN", "開く"}, {"NOT SET", "未設定"}, {"SD CARD", "SDカード"},
+    {"NO SD CARD", "SDカードなし"}, {"BACKUP", "保存"}, {"RESTORE", "復元"}, {"FORMAT", "初期化"},
+    {"BACKED UP", "保存しました"}, {"SD CLEARED", "SDを消去しました"}, {"SD WRITE FAILED", "SD書き込み失敗"},
+    {"NO BACKUP ON SD", "SDに保存なし"}, {"TAP OK? TO RESTORE", "OK?で復元"}, {"TAP OK? TO ERASE SD", "OK?でSD消去"},
+    {"TAP OK? TO DELETE", "OK?で削除"}, {"DELETED", "削除しました"}, {"DELETE ONE FIRST", "先に1台削除して"},
+    {"ADD A STATION FIRST", "先に号機を登録して"}, {"SET A NETWORK WITH SETUP", "設定でWi-Fiを登録して"},
+    {"RESTORED: RESTARTING", "復元・再起動します"}, {"SETTINGS RESTORED FROM SD", "SDから設定を復元"},
+    {"AC FAILED", "AC失敗"}, {"DC FAILED", "DC失敗"}, {"LED FAILED", "ライト失敗"}, {"LIGHT", "ライト"},
+    {"LIGHT OFF", "ライト オフ"}, {"LIGHT COOL", "ライト 白"}, {"LIGHT WARM", "ライト 暖色"}, {"LIGHT SOS", "ライト SOS"},
+    {"COOL", "白"}, {"WARM", "暖色"}, {"HOLD 5S: DC OFF", "5秒長押しでDCオフ"},
+    {"KEEP HOLDING / LIFT TO CANCEL", "そのまま押す／離すと中止"}, {"REMAIN", "残り"}, {"TIME LEFT", "残り時間"},
+    {"TO FULL", "満充電まで"}, {"IN NOW", "入力"}, {"OUT NOW", "出力"}, {"AVG IN", "平均入力"}, {"AVG OUT", "平均出力"},
+    {"STANDBY POWER", "待機電力"}, {"STANDBY", "待機中"}, {"WORKING", "動作中"}, {"FAULT", "故障"},
+    {"SOLAR", "ソーラー"}, {"CAR", "車"}, {"CAR BATT", "車のバッテリー"}, {"BATT PORT", "バッテリー端子"},
+    {"SYSTEM", "システム"}, {"SILENT", "静音"}, {"OUTPUT", "出力"}, {"TYPE", "種類"}, {"OUT V", "出力電圧"},
+    {"OUT A", "出力電流"}, {"NO BATTERY", "電池なし"}, {"NO STATION", "号機なし"}, {"CLOCK", "時計"},
+    {"SPACE", "空き"}, {"LOG", "ログ"}, {"AUTO", "自動"}, {"READY", "準備OK"}, {"SENDING...", "送信中…"},
+    {"READING...", "読み取り中…"}, {"MAIN", "本体"}, {"CHARGER", "充電器"}, {"NONE", "なし"},
+    // prefixes (end in a space): the rest of the text is kept
+    {"TO STATION ", "号機へ "}, {"BATT ", "電池 "}, {"PACK ", "パック "}, {"MAX ", "最大 "},
+};
+static String tr(const String &s) {
+  if (uiLang != 0 || !s.length()) return s;
+  for (auto &e : JA)
+    if (s == e[0]) return e[1];
+  for (auto &e : JA) {
+    size_t n = strlen(e[0]);
+    if (n && e[0][n - 1] == ' ' && s.startsWith(e[0])) return String(e[1]) + s.substring(n);
+  }
+  // "D+ON  BATT 30%" style: translate a known prefix after the first word gap
+  int g = s.indexOf("  ");
+  if (g > 0) return s.substring(0, g + 2) + tr(s.substring(g + 2));
+  return s;
+}
+static void drawT(const String &s0, int x, int y) {
+  String s = tr(s0);
+  bool ascii = true;
+  for (size_t i = 0; i < s.length() && ascii; i++) ascii = (unsigned char)s[i] < 0x80;
+  if (ascii) {
+    canvas.drawString(s, x, y);
+    return;
+  }
+  const lgfx::IFont *was = canvas.getFont();
+  int h = canvas.fontHeight();
+  canvas.setFont(h <= 18 ? &fonts::lgfxJapanGothicP_16 : h <= 23 ? &fonts::lgfxJapanGothicP_20 : &fonts::lgfxJapanGothicP_24);
+  canvas.drawString(s, x, y);
+  canvas.setFont(was);
+}
+static void drawT(const char *s, int x, int y) { drawT(String(s), x, y); }
+
 static bool screenOn = true;
 
 // A VLW font kept in flash; M5GFX reads it through the wrapper.
@@ -1922,16 +1986,24 @@ class TouchInput {
   uint32_t downSince_ = 0;
 
  public:
+  uint32_t rawSince_ = 0;  // raw contact start (touch sensitivity)
   void update() {  // call after M5.update()
     const auto &d = M5.Touch.getDetail();
-    bool pressed = d.isPressed();
-    if (pressed || d.wasClicked()) {
+    bool raw = d.isPressed();
+    // touch sensitivity: a contact only counts once it has lasted TOUCH_HOLD_MS,
+    // so a brushing finger or a cable lying on the glass for a moment is ignored
+    int hold = TOUCH_HOLD_MS[touchHold];
+    if (raw && !rawSince_) rawSince_ = millis() | 1;
+    if (!raw) rawSince_ = 0;
+    bool pressed = raw && (hold == 0 || down_ || millis() - rawSince_ >= (uint32_t)hold);
+    if (pressed || (hold == 0 && d.wasClicked())) {
       x_ = d.x;
       y_ = d.y;
     }
     // A very short tap can start and end between two updates (e.g. while the
-    // screen is being drawn): we only see it as "clicked". Count it as a tap.
-    if (!pressed && !down_ && d.wasClicked()) {
+    // screen is being drawn): we only see it as "clicked". Count it as a tap
+    // (not with a lower sensitivity: that is just what it is there to ignore).
+    if (hold == 0 && !pressed && !down_ && d.wasClicked()) {
       tap_ = true;
       tapX_ = startX_ = x_;
       tapY_ = startY_ = y_;
@@ -2025,7 +2097,7 @@ static void drawBadge(int x, int cy, int number, uint16_t bg, uint16_t fg) {
   canvas.setFont(&fHdr.font);
   canvas.setTextColor(fg);
   canvas.setTextDatum(textdatum_t::middle_center);
-  canvas.drawString(String(number), x + 11, cy + 1);
+  drawT(String(number), x + 11, cy + 1);
 }
 
 // Main screen top row: "[n] MODEL >" on the left; status and the CoreS3 battery on the right.
@@ -2039,10 +2111,10 @@ static void drawMainHeader() {
   canvas.setFont(&fHdr.font);
   canvas.setTextColor(C_TEXT);
   canvas.setTextDatum(textdatum_t::middle_left);
-  canvas.drawString(title, tx, 16);
+  drawT(title, tx, 16);
   if (registeredCount() >= 2) {
     canvas.setTextColor(C_SUB);
-    canvas.drawString(">", tx + canvas.textWidth(title) + 6, 16);
+    drawT(">", tx + canvas.textWidth(title) + 6, 16);
   }
 
   // CoreS3 battery: outline + fill + percent (green while charging)
@@ -2055,7 +2127,7 @@ static void drawMainHeader() {
     canvas.setFont(&fLbl.font);
     canvas.setTextColor(bc);
     canvas.setTextDatum(textdatum_t::middle_left);
-    canvas.drawString(String(boardBat) + "%", bx + 26, 16);
+    drawT(String(boardBat) + "%", bx + 26, 16);
   }
 
   bool live = strcmp(connText(), "CONNECTED") == 0;
@@ -2070,7 +2142,7 @@ static void drawMainHeader() {
   canvas.setFont(&fLbl.font);
   canvas.setTextColor(col);
   canvas.setTextDatum(textdatum_t::middle_right);
-  canvas.drawString(msg, 250, 16);
+  drawT(msg, 250, 16);
   int dotX = 250 - canvas.textWidth(msg) - 8;
   canvas.fillCircle(dotX, 16, 3, col);  // Bluetooth link
 
@@ -2096,12 +2168,12 @@ static void drawPowerCard(int x, int inW, int outW) {
     canvas.setFont(&fLbl.font);
     canvas.setTextColor(C_SUB);
     canvas.setTextDatum(textdatum_t::middle_left);
-    canvas.drawString(labels[i], x + 10, cy);
+    drawT(labels[i], x + 10, cy);
     canvas.setFont(&fVal.font);
     canvas.setTextColor(vals[i] > 0 ? C_TEXT : C_SUB);
     canvas.setTextDatum(textdatum_t::middle_right);
     String v = vals[i] < 0 ? String("-") : String(vals[i]) + "W";
-    canvas.drawString(v, x + COL_W - 10, cy + 1);
+    drawT(v, x + COL_W - 10, cy + 1);
   }
 }
 
@@ -2114,10 +2186,10 @@ static void drawSwitch(const Rect &r, const char *name, int on, bool busy) {
   canvas.setTextColor(fg);
   int cy = r.y + r.h / 2 + 1;
   canvas.setTextDatum(textdatum_t::middle_left);
-  canvas.drawString(name, r.x + 16, cy);
+  drawT(name, r.x + 16, cy);
   const char *st = busy ? "..." : on == 1 ? "ON" : on == 0 ? "OFF" : "-";
   canvas.setTextDatum(textdatum_t::middle_right);
-  canvas.drawString(st, r.x + r.w - 16, cy);
+  drawT(st, r.x + r.w - 16, cy);
 }
 
 // built-in light button (shown only for stations that have one)
@@ -2129,10 +2201,10 @@ static void drawLight(const Rect &r, int mode, bool busy) {
   canvas.setTextColor(fg);
   canvas.setTextDatum(textdatum_t::middle_center);
   canvas.setFont(&fBtn.font);
-  canvas.drawString("LIGHT", r.x + r.w / 2, r.y + 22);
+  drawT("LIGHT", r.x + r.w / 2, r.y + 22);
   canvas.setFont(&fLbl.font);
   const char *nm = mode == 1 ? "COOL" : mode == 2 ? "WARM" : mode == 3 ? "SOS" : "OFF";
-  canvas.drawString(nm, r.x + r.w / 2, r.y + r.h - 16);
+  drawT(nm, r.x + r.w / 2, r.y + r.h - 16);
 }
 
 // ---- DC off needs a 5 s hold on the DC button ----
@@ -2287,7 +2359,7 @@ static void drawEnergy(int x) {
     canvas.setTextDatum(textdatum_t::baseline_center);
     canvas.setFont(&fClk.font);  // 52 px: digits are 46 px tall, centred in the 62 px panel
     if (canvas.textWidth(t) > R - x - 12) canvas.setFont(&fBtn.font);
-    canvas.drawString(t, (x + R) / 2, Y + (H + 46) / 2);
+    drawT(t, (x + R) / 2, Y + (H + 46) / 2);
     return;
   }
   if (frame) {
@@ -2367,14 +2439,14 @@ static void drawEnergy(int x) {
     canvas.setFont(&fLbl.font);
     canvas.setTextDatum(textdatum_t::middle_left);
     canvas.setTextColor(lblCol);
-    canvas.drawString(label[i], x + 9, cy);
+    drawT(label[i], x + 9, cy);
     canvas.setTextDatum(textdatum_t::middle_right);
     canvas.setTextColor(C_SUB);
-    canvas.drawString(unit[i], R - 9, cy + 3);
+    drawT(unit[i], R - 9, cy + 3);
     int uw = canvas.textWidth(unit[i]);
     canvas.setFont(&fBtn.font);
     canvas.setTextColor(bright[i] ? C_TEXT : C_SUB);
-    canvas.drawString(num[i], R - 9 - uw - 4, cy + 1);
+    drawT(num[i], R - 9 - uw - 4, cy + 1);
   }
 }
 
@@ -2389,11 +2461,11 @@ static void drawInfoCard(int x, const char *l1, const String &v1, const char *l2
     canvas.setFont(&fLbl.font);
     canvas.setTextColor(C_SUB);
     canvas.setTextDatum(textdatum_t::middle_left);
-    canvas.drawString(ls[i], x + 10, cy);
+    drawT(ls[i], x + 10, cy);
     canvas.setFont(&fVal.font);
     canvas.setTextColor(C_TEXT);
     canvas.setTextDatum(textdatum_t::middle_right);
-    canvas.drawString(*vs[i], x + COL_W - 10, cy + 1);
+    drawT(*vs[i], x + COL_W - 10, cy + 1);
   }
 }
 static String dv(int v) { return String(v / 10) + "." + String(abs(v) % 10) + "V"; }   // 0.1 V units
@@ -2408,13 +2480,13 @@ static void renderCharger() {
   int bw = canvas.textWidth(big);
   canvas.setTextColor(v.cgOutW > 5 ? C_TEXT : C_SUB);
   canvas.setTextDatum(textdatum_t::baseline_left);
-  canvas.drawString(big, 10, SOC_BASE);
+  drawT(big, 10, SOC_BASE);
   canvas.setFont(&fPct.font);
-  canvas.drawString("W", 10 + bw + 4, SOC_BASE);
+  drawT("W", 10 + bw + 4, SOC_BASE);
   canvas.setFont(&fLbl.font);
   canvas.setTextColor(C_SUB);
   canvas.setTextDatum(textdatum_t::top_right);
-  canvas.drawString(String(v.cgKind == 2 ? "PPS " : "TO STATION ") + dv(v.cgOutDV), 312, 46);
+  drawT(String(v.cgKind == 2 ? "PPS " : "TO STATION ") + dv(v.cgOutDV), 312, 46);
   canvas.setFont(&fHdr.font);
   canvas.setTextColor(C_TEXT);
   if (v.cgKind == 2) {
@@ -2423,13 +2495,13 @@ static void renderCharger() {
     String top = v.soc >= 0 ? "BATT " + String(v.soc) + "%" : String("NO BATTERY");
     if (v.cgDplus >= 0) top = String(v.cgDplus ? "D+ON  " : "D+OFF  ") + top;
     canvas.setTextColor(v.cgDplus == 1 ? C_GREEN : C_TEXT);
-    canvas.drawString(top, 312, 66);
+    drawT(top, 312, 66);
     drawInfoCard(COL_L, "SOLAR", String(v.cgSolarW) + "W", "CAR", dv(v.cgAltDV));
     drawInfoCard(COL_R, "CAR", String(abs(v.cgAltW)) + "W", "BATT PORT", sw(v.cgBatW));
   } else {
     bool fault = v.cgFault != 0, work = v.cgState & 1;
     canvas.setTextColor(fault ? C_RED : (work || v.cgOutW > 5) ? C_GREEN : C_SUB);
-    canvas.drawString(fault ? "FAULT" : (work || v.cgOutW > 5) ? "WORKING" : "STANDBY", 312, 66);
+    drawT(fault ? "FAULT" : (work || v.cgOutW > 5) ? "WORKING" : "STANDBY", 312, 66);
     // as on the Tab5: car battery volts, output volts and amps (no totals)
     String bt = v.cgBatType == 1 ? " 12V" : v.cgBatType == 2 ? " 24V" : "";
     drawInfoCard(COL_L, "CAR BATT", dv(v.cgCarDV), "TYPE", bt.length() ? bt.substring(1) : String("-"));
@@ -2460,9 +2532,9 @@ static void renderStatus() {
   int sw = canvas.textWidth(s);
   canvas.setTextColor(have ? C_TEXT : C_SUB);
   canvas.setTextDatum(textdatum_t::baseline_left);
-  canvas.drawString(s, 10, SOC_BASE);
+  drawT(s, 10, SOC_BASE);
   canvas.setFont(&fPct.font);
-  canvas.drawString("%", 10 + sw + 4, SOC_BASE);
+  drawT("%", 10 + sw + 4, SOC_BASE);
   drawEnergy(10 + sw + 4 + canvas.textWidth("%") + 10);
 
   // While DC is being held off, the finger covers the DC button: show the
@@ -2476,14 +2548,14 @@ static void renderStatus() {
     canvas.setFont(&fSoc.font);
     canvas.setTextColor(C_RED);
     canvas.setTextDatum(textdatum_t::baseline_center);
-    canvas.drawString(String((left + 999) / 1000), PX + 44, PY + 62);
+    drawT(String((left + 999) / 1000), PX + 44, PY + 62);
     canvas.setTextDatum(textdatum_t::middle_left);
     canvas.setFont(&fBtn.font);
     canvas.setTextColor(C_TEXT);
-    canvas.drawString("DC OFF", PX + 92, PY + 22);
+    drawT("DC OFF", PX + 92, PY + 22);
     canvas.setFont(&fLbl.font);
     canvas.setTextColor(C_SUB);
-    canvas.drawString("KEEP HOLDING / LIFT TO CANCEL", PX + 92, PY + 44);
+    drawT("KEEP HOLDING / LIFT TO CANCEL", PX + 92, PY + 44);
     int full = PW - 92 - 14;
     int done = full - (int)((uint64_t)full * left / DC_OFF_HOLD_MS);
     canvas.fillRoundRect(PX + 92, PY + 56, full, 7, 3, C_LINE);
@@ -2518,10 +2590,10 @@ static void renderStatus() {
     canvas.setTextColor(C_TEXT);
     canvas.setTextDatum(textdatum_t::middle_center);
     canvas.setFont(&fBtn.font);
-    canvas.drawString("PACK " + String(S().packCur > 0 ? S().packCur : 1) + "/" + String(S().packCount), r.x + r.w / 2,
+    drawT("PACK " + String(S().packCur > 0 ? S().packCur : 1) + "/" + String(S().packCount), r.x + r.w / 2,
                       r.y + 22);
     canvas.setFont(&fLbl.font);
-    canvas.drawString(S().expSoc >= 0 ? String(S().expSoc) + "%" : String(S().packCur == 1 ? "MAIN" : "--"),
+    drawT(S().expSoc >= 0 ? String(S().expSoc) + "%" : String(S().packCur == 1 ? "MAIN" : "--"),
                       r.x + r.w / 2, r.y + r.h - 16);
   }
 }
@@ -2540,12 +2612,12 @@ static void drawListHeader(const char *title, const char *sub) {
   canvas.setFont(&fHdr.font);
   canvas.setTextColor(C_TEXT);
   canvas.setTextDatum(textdatum_t::middle_left);
-  canvas.drawString(title, 10, 18);
+  drawT(title, 10, 18);
   if (sub) {
     int w = canvas.textWidth(title);
     canvas.setFont(&fLbl.font);
     canvas.setTextColor(C_SUB);
-    canvas.drawString(sub, 10 + w + 8, 19);
+    drawT(sub, 10 + w + 8, 19);
   }
 }
 
@@ -2554,7 +2626,7 @@ static void drawHeaderButton(const Rect &r, const char *t, uint16_t bg, uint16_t
   canvas.fillRoundRect(r.x, r.y, r.w, r.h, 8, bg);
   canvas.setTextColor(fg);
   canvas.setTextDatum(textdatum_t::middle_center);
-  canvas.drawString(t, r.x + r.w / 2, r.y + r.h / 2 + 1);
+  drawT(t, r.x + r.w / 2, r.y + r.h / 2 + 1);
 }
 
 static void drawListFlash() {  // feedback ("ADDED AS No.2" etc.) over the title
@@ -2564,7 +2636,7 @@ static void drawListFlash() {  // feedback ("ADDED AS No.2" etc.) over the title
   canvas.fillRoundRect(6, 4, w, 28, 8, C_CARD);
   canvas.setTextColor(C_AMBER);
   canvas.setTextDatum(textdatum_t::middle_left);
-  canvas.drawString(flash, 14, 19);
+  drawT(flash, 14, 19);
 }
 
 static int regMaxScroll() {
@@ -2594,7 +2666,7 @@ static void renderRegistered() {
     canvas.setFont(&fHdr.font);
     canvas.setTextColor(C_TEXT);
     canvas.setTextDatum(textdatum_t::middle_left);
-    canvas.drawString("MAX " + String(slotLimit), REG_X + 10, y + 14);
+    drawT("MAX " + String(slotLimit), REG_X + 10, y + 14);
     char inf[48];  // connected now, and the free memory (a full house needs some)
     static int mostLive = 0;
     if (live > mostLive) mostLive = live;
@@ -2602,13 +2674,13 @@ static void renderRegistered() {
              (unsigned)(ESP.getMinFreeHeap() / 1024));
     canvas.setFont(&fLbl.font);
     canvas.setTextColor(C_SUB);
-    canvas.drawString(inf, REG_X + 10, y + 33);
+    drawT(inf, REG_X + 10, y + 33);
     canvas.setTextColor(C_TEXT);
     canvas.fillRoundRect(MAXROW_MINUS_X, y + 6, MAXROW_BTN_W, h - 12, 6, slotLimit > max(1, registeredCount()) ? C_OFF : C_LINE);
     canvas.fillRoundRect(MAXROW_PLUS_X, y + 6, MAXROW_BTN_W, h - 12, 6, slotLimit < MAX_SLOTS ? C_OFF : C_LINE);
     canvas.setTextDatum(textdatum_t::middle_center);
-    canvas.drawString("-", MAXROW_MINUS_X + MAXROW_BTN_W / 2, cy + 1);
-    canvas.drawString("+", MAXROW_PLUS_X + MAXROW_BTN_W / 2, cy + 1);
+    drawT("-", MAXROW_MINUS_X + MAXROW_BTN_W / 2, cy + 1);
+    drawT("+", MAXROW_PLUS_X + MAXROW_BTN_W / 2, cy + 1);
   }
   for (int i = 0; i < rows; i++) {
     int y = REG_TOP + i * REG_ROW - listScroll, h = REG_ROW - 5, cy = y + h / 2;
@@ -2620,18 +2692,18 @@ static void renderRegistered() {
     if (!used) {
       canvas.setFont(&fLbl.font);
       canvas.setTextColor(C_SUB);
-      canvas.drawString("EMPTY  (tap to add)", REG_X + 40, cy + 1);
+      drawT("EMPTY  (tap to add)", REG_X + 40, cy + 1);
       continue;
     }
     canvas.setFont(&fHdr.font);
     canvas.setTextColor(C_TEXT);
     String name = deviceLabel(slots[i]);
-    canvas.drawString(name, REG_X + 40, y + 14);
+    drawT(name, REG_X + 40, y + 14);
     int nameEnd = REG_X + 40 + canvas.textWidth(name);
     canvas.setFont(&fLbl.font);
     canvas.setTextColor(act ? C_TEXT : C_SUB);
     if (nameEnd + 8 + canvas.textWidth("00:00") < CAP_X - 4)
-      canvas.drawString(slots[i].addr.substring(12), nameEnd + 8, y + 15);  // end of the address
+      drawT(slots[i].addr.substring(12), nameEnd + 8, y + 15);  // end of the address
     // connection dot, rated capacity and standby watts underneath
     uint16_t dot = links[i].st == Link::Live ? C_GREEN : links[i].st == Link::Handshake ? C_AMBER : C_LINE;
     canvas.fillCircle(REG_X + 44, y + 33, 4, dot);
@@ -2645,10 +2717,10 @@ static void renderRegistered() {
       if (regDiag) sub = dg;
       else if (K.st != Link::Live || strcmp(K.conn, "CONNECTED") != 0) sub = String(K.conn);
     }
-    canvas.drawString(sub, REG_X + 52, y + 33);
+    drawT(sub, REG_X + 52, y + 33);
     if (regDiag) {  // state where the buttons were
       canvas.setTextDatum(textdatum_t::middle_right);
-      canvas.drawString(links[i].st == Link::Live ? "ON" : links[i].conn, REG_X + REG_W - 8, y + 14);
+      drawT(links[i].st == Link::Live ? "ON" : links[i].conn, REG_X + REG_W - 8, y + 14);
       continue;
     }
     // buttons
@@ -2657,8 +2729,8 @@ static void renderRegistered() {
     canvas.fillRoundRect(DEL_X, y + 6, DEL_W, h - 12, 6, armed ? C_RED : C_OFF);
     canvas.setTextColor(C_TEXT);
     canvas.setTextDatum(textdatum_t::middle_center);
-    canvas.drawString("W", SET_X + SET_W / 2, cy + 1);
-    canvas.drawString(armed ? "OK?" : "DEL", DEL_X + DEL_W / 2, cy + 1);
+    drawT("W", SET_X + SET_W / 2, cy + 1);
+    drawT(armed ? "OK?" : "DEL", DEL_X + DEL_W / 2, cy + 1);
   }
   canvas.clearClipRect();
   int maxS = regMaxScroll();
@@ -2682,7 +2754,7 @@ static void renderNearby() {
     canvas.setFont(&fHdr.font);
     canvas.setTextColor(C_SUB);
     canvas.setTextDatum(textdatum_t::middle_center);
-    canvas.drawString("Searching...", 160, (LIST_TOP + LIST_BOT) / 2);
+    drawT("Searching...", 160, (LIST_TOP + LIST_BOT) / 2);
   }
   for (int i = 0; i < (int)found.size(); i++) {
     int y = LIST_TOP + i * LIST_ROW - listScroll, h = LIST_ROW - 5;
@@ -2692,21 +2764,21 @@ static void renderNearby() {
     canvas.setFont(&fHdr.font);
     canvas.setTextColor(C_TEXT);
     canvas.setTextDatum(textdatum_t::middle_left);
-    canvas.drawString(deviceLabel(found[i]), LIST_X + 10, y + 14);
+    drawT(deviceLabel(found[i]), LIST_X + 10, y + 14);
     canvas.setFont(&fLbl.font);
     canvas.setTextColor(C_SUB);
     String info = found[i].addr + "   " + String((int)found[i].rssi) + " dBm";
-    canvas.drawString(info, LIST_X + 10, y + 33);
+    drawT(info, LIST_X + 10, y + 33);
     if (reg >= 0) {
       canvas.setTextColor(C_SUB);
       canvas.setTextDatum(textdatum_t::middle_right);
-      canvas.drawString("REGISTERED", LIST_X + LIST_W - 40, y + h / 2);
+      drawT("REGISTERED", LIST_X + LIST_W - 40, y + h / 2);
       drawBadge(LIST_X + LIST_W - 32, y + h / 2, reg + 1, C_BLUE, C_TEXT);
     } else {
       canvas.setFont(&fHdr.font);
       canvas.setTextColor(C_GREEN);
       canvas.setTextDatum(textdatum_t::middle_right);
-      canvas.drawString("+ ADD", LIST_X + LIST_W - 10, y + h / 2);
+      drawT("+ ADD", LIST_X + LIST_W - 10, y + h / 2);
     }
   }
   canvas.clearClipRect();
@@ -2745,10 +2817,10 @@ static void renderWifi() {
     canvas.setFont(&fLbl.font);
     canvas.setTextColor(C_SUB);
     canvas.setTextDatum(textdatum_t::middle_left);
-    canvas.drawString(rows[i].k, 16, y);
+    drawT(rows[i].k, 16, y);
     canvas.setFont(&fHdr.font);
     canvas.setTextColor(i == 0 && wifiConnected() && !wifiSetup ? C_GREEN : C_TEXT);
-    canvas.drawString(rows[i].v, 110, y);
+    drawT(rows[i].v, 110, y);
   }
   canvas.setFont(&fHdr.font);
   drawHeaderButton(R_WIFI_SETUP, wifiSetup ? "STOP SETUP" : "SETUP", wifiSetup ? C_AMBER : C_OFF,
@@ -2784,7 +2856,7 @@ static void drawSbButton(const Rect &r, const char *t, uint16_t bg, uint16_t fg)
   canvas.fillRoundRect(r.x, r.y, r.w, r.h, 8, bg);
   canvas.setTextColor(fg);
   canvas.setTextDatum(textdatum_t::middle_center);
-  canvas.drawString(t, r.x + r.w / 2, r.y + r.h / 2 + 1);
+  drawT(t, r.x + r.w / 2, r.y + r.h / 2 + 1);
 }
 
 static void renderStandby() {
@@ -2793,13 +2865,13 @@ static void renderStandby() {
   canvas.setFont(&fHdr.font);
   canvas.setTextColor(C_TEXT);
   canvas.setTextDatum(textdatum_t::middle_left);
-  canvas.drawString(deviceLabel(slots[i]), 38, 20);
+  drawT(deviceLabel(slots[i]), 38, 20);
   canvas.setFont(&fLbl.font);
   canvas.setTextColor(C_SUB);
   canvas.setTextDatum(textdatum_t::middle_right);
-  canvas.drawString("STANDBY POWER", 312, 20);
+  drawT("STANDBY POWER", 312, 20);
   canvas.setTextDatum(textdatum_t::middle_left);
-  canvas.drawString("added to the energy totals while the output is on", 8, 46);
+  drawT("added to the energy totals while the output is on", 8, 46);
 
   const char *names[2] = {"AC ON", "DC ON"};
   const Rect *mi[2] = {&SB_AC_MINUS, &SB_DC_MINUS}, *pl[2] = {&SB_AC_PLUS, &SB_DC_PLUS};
@@ -2809,7 +2881,7 @@ static void renderStandby() {
     canvas.setFont(&fHdr.font);
     canvas.setTextColor(C_TEXT);
     canvas.setTextDatum(textdatum_t::middle_left);
-    canvas.drawString(names[k], 16, m.y + m.h / 2 + 1);
+    drawT(names[k], 16, m.y + m.h / 2 + 1);
     canvas.setFont(&fBtn.font);
     drawSbButton(m, "-", C_OFF, C_TEXT);
     drawSbButton(p, "+", C_OFF, C_TEXT);
@@ -2817,7 +2889,7 @@ static void renderStandby() {
     canvas.setTextColor(C_TEXT);
     canvas.setTextDatum(textdatum_t::middle_center);
     String v = String(k == 0 ? sbAC[i] : sbDC[i]) + "W";
-    canvas.drawString(v, (m.x + m.w + p.x) / 2, m.y + m.h / 2 + 1);
+    drawT(v, (m.x + m.w + p.x) / 2, m.y + m.h / 2 + 1);
   }
   canvas.setFont(&fHdr.font);
   drawSbButton(SB_DEFAULT, "DEFAULT 10/5", C_OFF, C_TEXT);
@@ -2870,15 +2942,15 @@ static void renderSplash() {
   canvas.setTextDatum(textdatum_t::middle_center);
   canvas.setFont(&fBtn.font);
   canvas.setTextColor(C_SUB);
-  canvas.drawString("Produced", SCR_W / 2, 62);
+  drawT("Produced", SCR_W / 2, 62);
   canvas.setFont(&fHdr.font);
-  canvas.drawString("By", SCR_W / 2, 104);
+  drawT("By", SCR_W / 2, 104);
   canvas.setFont(&fName.font);
   canvas.setTextColor(C_TEXT);
-  canvas.drawString("のんちゃん", SCR_W / 2, 156);
+  drawT("のんちゃん", SCR_W / 2, 156);
   canvas.setFont(&fLbl.font);
   canvas.setTextColor(C_SUB);
-  canvas.drawString("fw " FW_VER, SCR_W / 2, 214);
+  drawT("fw " FW_VER, SCR_W / 2, 214);
 }
 
 static void render() {
@@ -4341,6 +4413,8 @@ static String settingsText() {
   }
   s += "emode=" + String((int)energyMode) + "\n";
   s += "bright=" + String((int)brightMode) + "\n";
+  s += "ui.lang=" + String(uiLang) + "\n";
+  s += "ui.touch=" + String(touchHold) + "\n";
   s += "wifi.ssid=" + wifiSsid + "\n";
   s += "wifi.pass=" + wifiPass + "\n";
   s += "wifi.on=" + String(wifiOn ? 1 : 0) + "\n";
@@ -4428,6 +4502,15 @@ static bool sdRestore() {
   saveEnergyMode();
   brightMode = constrain((int)kvGet(kv, "bright", "0").toInt(), 0, BR_COUNT - 1);
   saveBrightMode();
+  uiLang = kvGet(kv, "ui.lang", "0").toInt() ? 1 : 0;
+  touchHold = constrain((int)kvGet(kv, "ui.touch", "0").toInt(), 0, 2);
+  {
+    Preferences p;
+    p.begin("ui", false);
+    p.putUChar("lang", uiLang);
+    p.putUChar("touch", touchHold);
+    p.end();
+  }
   if (kvGet(kv, "wifi.ssid").length() || kvGet(kv, "wifi.ssid2").length()) {
     wifiSsid = kvGet(kv, "wifi.ssid");
     wifiPass = kvGet(kv, "wifi.pass");
@@ -4656,10 +4739,10 @@ static void renderSd() {
     canvas.setFont(&fLbl.font);
     canvas.setTextColor(C_SUB);
     canvas.setTextDatum(textdatum_t::middle_left);
-    canvas.drawString(rows[i][0], 16, y);
+    drawT(rows[i][0], 16, y);
     canvas.setFont(&fHdr.font);
     canvas.setTextColor(i == 0 && sdOk ? C_GREEN : C_TEXT);
-    canvas.drawString(rows[i][1], 110, y);
+    drawT(rows[i][1], 110, y);
   }
   bool armed = millis() < sdConfirmUntil;
   canvas.setFont(&fHdr.font);
@@ -4902,6 +4985,14 @@ static void handleSettingsForm() {
     h += String("<option value=") + k + (brightMode == k ? " selected" : "") + ">" + bm[k] + "</option>";
   h += "</select>";
   if (lightOk) h += "<p class=s>今の周りの明るさ（センサー値）：" + String(lightRaw) + "　画面：" + String(brightNow) + " / 255</p>";
+  h += "<h3>画面</h3>表示の言語<select name=lang><option value=0" + String(uiLang == 0 ? " selected" : "") +
+       ">日本語</option><option value=1" + String(uiLang == 1 ? " selected" : "") + ">English</option></select>";
+  h += "タッチの感度<select name=touch>";
+  {
+    const char *tn[3] = {"標準", "低め（短く触れただけでは反応しない）", "もっと低く"};
+    for (int k = 0; k < 3; k++) h += String("<option value=") + k + (touchHold == k ? " selected" : "") + ">" + tn[k] + "</option>";
+  }
+  h += "</select>";
   h += "<h3>Wi-Fi</h3>ネットワーク名（SSID）<input name=ssid value='" + htmlEsc(wifiSsid) +
        "'>パスワード<input name=pass type=password placeholder='変えない場合は空欄'>"
        "<p class=s>2つめのネットワーク（車の iPhone と家の Wi-Fi など）</p>ネットワーク名 2<input name=ssid2 value='" +
@@ -4948,6 +5039,16 @@ static void handleSettingsSave() {
   if (web.hasArg("bright")) {
     brightMode = constrain((int)web.arg("bright").toInt(), 0, BR_COUNT - 1);
     saveBrightMode();
+  }
+  if (web.hasArg("lang") || web.hasArg("touch")) {
+    uiLang = web.arg("lang").toInt() ? 1 : 0;
+    touchHold = constrain((int)web.arg("touch").toInt(), 0, 2);
+    Preferences p;
+    p.begin("ui", false);
+    p.putUChar("lang", uiLang);
+    p.putUChar("touch", touchHold);
+    p.end();
+    sdSettingsDirty = true;
   }
   String ss = web.arg("ssid");
   ss.trim();
@@ -5921,6 +6022,13 @@ void setup() {
   xTaskCreatePinnedToCore(bleTask, "ble", 16 * 1024, nullptr, 1, nullptr, 0);
   xTaskCreatePinnedToCore(keyTask, "blekey", 16 * 1024, nullptr, 2, nullptr, 0);  // key exchanges (ECDH needs stack)
 
+  {
+    Preferences p;
+    p.begin("ui", true);
+    uiLang = p.getUChar("lang", 0) ? 1 : 0;
+    touchHold = constrain((int)p.getUChar("touch", 0), 0, 2);
+    p.end();
+  }
   loadWifi();  // Wi-Fi remote: only if a network has been set and switched on
   if (wifiOn && wifiAny()) wifiApply();
 }
