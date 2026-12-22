@@ -40,6 +40,11 @@ def main():
     shutil.copy2(a.merged, os.path.join(cdir, "bluetti-cores3-merged.bin"))
     with open(os.path.join(cdir, "latest.txt"), "w") as f:
         f.write(a.version + "\n")
+    # for the Tab5's CoreS3 writer: "<version> <size> <md5>" of the merged image
+    import hashlib
+    mb = open(a.merged, "rb").read()
+    with open(os.path.join(cdir, "flash.txt"), "w") as f:
+        f.write("%s %d %s\n" % (a.version, len(mb), hashlib.md5(mb).hexdigest()))
 
     if a.channel == "release":
         print(f"[release] published {a.version}  (latest-only)")
