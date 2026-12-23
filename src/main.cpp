@@ -405,6 +405,7 @@ static String bbName(int slot, int code) {
 
 // Wi-Fi history names the saved network, never its name (logs are shared)
 static String wname(int k) { return String("network ") + (k + 1) + (k == wifiPrefNet() && wifiPref >= 2 ? " (preferred)" : ""); }
+static volatile uint32_t wifiJoinUntil = 0;  // joining a network that is in range: the units wait with scans and connects
 static bool wifiSetup = false;  // setup access point running (not saved)
 
 static void loadWifi() {
@@ -1976,7 +1977,9 @@ static void bleStep() {
     uint32_t t = max<uint32_t>(1, millis() - L.missSince);
     if (!missing || t < missing) missing = t;
   }
-  if (anyHandshake) stopScan();
+  // Wi-Fi is joining: it gets the radio for a moment (it failed with many units around)
+  bool wifiTurn = wifiJoinUntil && !due(wifiJoinUntil) && !listOpen && !remoteNear;
+  if (anyHandshake || wifiTurn) stopScan();
   else if (needScan) {
     bool full = !anyConnected || (listOpen && listPage == PAGE_NEAR) || remoteNear;
     // With many units connected the light scan can miss a unit for a long time:
@@ -2014,7 +2017,7 @@ static void bleStep() {
   }
   for (int k = 0; k <= MAX_SLOTS; k++) {
     int i = k < MAX_SLOTS ? k : cand;  // the last round is the connect attempt
-    if (i < 0) break;
+    if (i < 0 || (k == MAX_SLOTS && wifiTurn)) break;
     Link &L = links[i];
     if (!L.dev.valid()) continue;
     if (k == MAX_SLOTS && L.st != Link::Off) break;
@@ -2131,7 +2134,7 @@ static const int TOUCH_HOLD_MS[3] = {0, 60, 120};
 // habit of pressing below the target is taken out this way. Saved ("ui" tdx/tdy).
 static int touchDx = 0, touchDy = 0;
 static const char *const JA[][2] = {
-    {"CONNECTED", "接続中"}, {"CONNECTING", "接続中…"}, {"CONNECTING...", "接続中…"}, {"SEARCHING", "検索中"},
+    {"CONNECTED", "接続中"}, {"CONNECTING", "つないでいます"}, {"CONNECTING...", "つないでいます"}, {"SEARCHING", "検索中"},
     {"RECONNECTING", "再接続中"}, {"READ ERROR", "読み取りエラー"}, {"NOT CONNECTED", "未接続"}, {"BUSY?", "使用中?"},
     {"PAIRING", "ペアリング中"}, {"OFF", "オフ"}, {"ON", "オン"}, {"BACK", "戻る"}, {"DONE", "完了"},
     {"REGISTERED", "登録"}, {"EMPTY  (tap to add)", "空き（タップで追加）"}, {"+ ADD", "+ 追加"}, {"DEL", "削除"}, {"REGISTERED TO TAB5", "Tab5 に登録しました"}, {"TOUCH", "タッチ"}, {"RESET", "リセット"}, {"NEARBY", "近くの号機"}, {"WIFI ON", "オン"}, {"WIFI OFF", "オフ"},
@@ -3669,7 +3672,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-23h"
+#define FW_VER "2026-12-23i"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -4786,24 +4789,49 @@ static void wifiLoop() {
   // on "connecting". If the link is down for 20 s, restart the connection
   // ourselves (the other saved network when the choice allows), then again
   // every 30 s until it comes back.
-  static uint32_t lostAt = 0, kickAt = 0;
+  static uint32_t lostAt = 0, kickAt = 0, seekAt = 0;
+  static bool seeking = false;
+  if (ws == WL_CONNECTED) wifiJoinUntil = 0;
   if (ws == WL_CONNECTED || wifiSetup || !wifiOn || !wifiAny()) {
     lostAt = 0;
   } else if (!lostAt) {
     lostAt = millis();
-  } else if (millis() - lostAt > 20000 && millis() - kickAt > 30000) {
+  } else if (!seeking && millis() - lostAt > 20000 && millis() - kickAt > 30000) {
     kickAt = millis();
     wifiFails++;
     int r = wifiLastReason;
     if (wifiFails <= 3 || wifiFails % 20 == 0)
       evLog("wifi: " + wname(wifiCur) + " not joined (" + wreason(r) + " " + String(r) + ") try " + String(wifiFails));
-    int k = wifiCur;
-    if (wifiPref >= 2 && netSsid(k ^ 1).length()) {
-      k ^= 1;
-      evLog("wifi: no luck with " + wname(wifiCur) + ", trying " + wname(k));
+    WiFi.disconnect(false);  // a scan is refused while a join is running
+    seeking = WiFi.scanNetworks(true, false, false, 120) == WIFI_SCAN_RUNNING;
+    seekAt = millis();
+    if (!seeking) wifiBegin(wifiPref >= 2 && netSsid(wifiCur ^ 1).length() ? wifiCur ^ 1 : wifiCur);
+  }
+  // Which saved network is in range? At home the car's router is not: no point in
+  // trying it (each try kept the home one waiting). Both in range: take turns.
+  // Neither: take turns too (an iPhone hotspot can hide until it is asked for).
+  if (seeking && (wifiSetup || !wifiOn)) seeking = false;  // switched off or to setup meanwhile
+  if (seeking) {
+    int n = WiFi.scanComplete();
+    if (ws == WL_CONNECTED || (n == WIFI_SCAN_RUNNING && millis() - seekAt > 10000)) n = 0;
+    if (n != WIFI_SCAN_RUNNING) {
+      seeking = false;
+      int rssi[2] = {-127, -127};
+      for (int i = 0; i < n; i++)
+        for (int k = 0; k < 2; k++)
+          if (netSsid(k).length() && WiFi.SSID(i) == netSsid(k)) rssi[k] = max(rssi[k], (int)WiFi.RSSI(i));
+      WiFi.scanDelete();
+      if (ws != WL_CONNECTED) {
+        int k = wifiCur, o = k ^ 1;
+        if (wifiPref >= 2 && netSsid(o).length() && (rssi[k] == -127 || rssi[o] > -127)) k = o;
+        if (wifiFails <= 3 || wifiFails % 20 == 0)
+          evLog("wifi: in range: network 1 " + (rssi[0] > -127 ? String(rssi[0]) : String("no")) + ", network 2 " +
+                (rssi[1] > -127 ? String(rssi[1]) : String("no")) + " (" + linksText() + ")");
+        if (rssi[k] > -127) wifiJoinUntil = millis() + 12000;
+        kickAt = millis();
+        wifiBegin(k);
+      }
     }
-    WiFi.disconnect(false);
-    wifiBegin(k);
   }
   // Preferred network back in range (an iPhone hotspot hides after a while):
   // look for it by name every 30 s while on the other one, as on the Tab5.
