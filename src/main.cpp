@@ -620,8 +620,13 @@ struct Link {
   const char *conn = "SEARCHING";
   volatile bool busyAC = false, busyDC = false, busyLed = false;  // a switch write is in flight
   Energy energy;
+  int8_t mergeA = 0;    // R100-147 in one read: 1 works, -1 this unit refuses it
+  uint8_t mergeFail = 0;
+  uint32_t missSince = 0, missLogAt = 0;  // not connected since / last said so in EVENTS
+  bool wasLive = false;
 };
 static Link links[MAX_SLOTS];  // links[i] serves slots[i]
+static volatile bool linkUp = false;  // a Tab5 is connected
 
 // Totals survive a restart. Stored with the station's address so a new
 // registration in the same number starts from zero.
@@ -1188,10 +1193,29 @@ static void poll(Link &L) {
   // stop between reads as soon as a command is queued.
   auto cmdWaiting = [] { return uxQueueMessagesWaiting(cmdQueue) > 0; };
   Bytes a, b, c;
-  bool okA = readRegisters(L, 100, 20, a);  // 102 SOC, 110.. model
+  // R100-119 and R140-147 in one request, as on the Tab5 (R120-139 come along,
+  // unused). A unit that answers only the short read keeps the separate ones.
+  bool okA = false, merged = false;
+  if (L.mergeA >= 0 && L.sessionHasData) {
+    Bytes ab;
+    if (readRegisters(L, 100, 48, ab)) {
+      a.assign(ab.begin(), ab.begin() + 40);
+      b.assign(ab.begin() + 80, ab.begin() + 96);
+      okA = merged = true;
+      L.mergeA = 1;
+      L.mergeFail = 0;
+    }
+  }
+  if (!okA && !(L.sessionHasData && cmdWaiting())) {
+    okA = readRegisters(L, 100, 20, a);  // 102 SOC, 110.. model
+    if (okA && L.mergeA >= 0 && L.sessionHasData && ++L.mergeFail >= 2) {
+      L.mergeA = -1;
+      evLog("No." + String((int)(&L - links) + 1) + " " + L.dev.name + ": R100-147 in one read refused, separate reads");
+    }
+  }
   bool skip = !okA && !L.sessionHasData;    // a fresh session that can't answer is dead
   bool aborted = cmdWaiting();
-  bool okB = !skip && !aborted && readRegisters(L, 140, 8, b);  // DC out, AC out, DC in, AC in
+  bool okB = merged || (!skip && !aborted && readRegisters(L, 140, 8, b));  // DC out, AC out, DC in, AC in
   aborted = aborted || cmdWaiting();
   bool okC = !skip && !aborted && readRegisters(L, REG_LED, 6, c);  // 2007 LED .. 2011 AC, 2012 DC
   aborted = aborted || cmdWaiting();
@@ -1418,22 +1442,31 @@ static ScanCB scanCB;
 // Scanning shares the one radio with the open connections. A near-100 % scan
 // starves them (timeouts, bad frames, dropped links), so while any station is
 // connected the scan only listens a small part of the time.
+static String linksText() {  // "7 units + Tab5"
+  int n = 0;
+  for (int i = 0; i < MAX_SLOTS; i++) n += links[i].dev.valid() && links[i].st == Link::Live;
+  return String(n) + (n == 1 ? " unit" : " units") + (linkUp ? " + Tab5" : ", no Tab5");
+}
+static String unitText(const Link &L) { return "No." + String((int)(&L - links) + 1) + " " + L.dev.name; }
 static int scanDuty = -1;  // 0 = light, 1 = full, -1 = not scanning
-static void startScan(bool full) {
+static void startScan(int want) {  // 0 light, 1 full, 2 half the time (short bursts, see bleStep)
   NimBLEScan *scan = NimBLEDevice::getScan();
-  int want = full ? 1 : 0;
   if (scan->isScanning() && scanDuty == want) return;
   if (scan->isScanning()) scan->stop();
   scan->clearResults();
-  if (full) {
+  if (want == 1) {
     scan->setInterval(100);
     scan->setWindow(99);
   } else {
-    scan->setInterval(320);  // listen 40 ms of every 320 ms
-    scan->setWindow(40);
+    scan->setInterval(320);  // listen 40 ms (half: 160 ms) of every 320 ms
+    scan->setWindow(want == 2 ? 160 : 40);
   }
   scanDuty = want;
-  scan->start(0, nullptr, false);
+  static uint32_t saidAt = 0;
+  if (!scan->start(0, nullptr, false) && (!saidAt || millis() - saidAt > 600000)) {
+    saidAt = millis();
+    evLog("scan did not start (" + linksText() + ")");
+  }
 }
 
 static void stopScan() {
@@ -1485,6 +1518,8 @@ static bool doConnect(Link &L) {
     L.failStreak++;
     L.lastFail = L.client->getLastError();
     Serial.printf("[ble] connect failed (%d)\n", L.lastFail);
+    if (L.failStreak <= 2 || L.failStreak % 20 == 0)
+      evLog(unitText(L) + ": connect failed, code " + String(L.lastFail) + ", " + String(L.failStreak) + " in a row (" + linksText() + ")");
     return false;
   }
   L.nConn++;
@@ -1766,8 +1801,56 @@ static void reconcileLinks() {
       links[i].status = Status();
       links[i].conn = "SEARCHING";
       links[i].retryAt = 0;
+      links[i].mergeA = 0;
+      links[i].mergeFail = 0;
+      links[i].wasLive = false;
+      links[i].missSince = 0;
     }
     loadEnergy(i);  // stored totals for the station now in this number (or zero)
+  }
+}
+
+static bool seenLately(const Link &L) {
+  Lock l;
+  int f = findDevice(L.dev.addr);
+  return f >= 0 && found[f].seen && millis() - found[f].seen < SEEN_FRESH_MS;
+}
+
+// EVENTS: units and the Tab5 coming and going, and why a unit stays away, each
+// with what else was connected at that moment (is there a limit at 8 links?).
+static void linkHistory() {
+  static bool tab5Was = false;
+  bool up = linkUp;
+  if (up != tab5Was) {
+    tab5Was = up;
+    evLog(String("Tab5 link ") + (up ? "up" : "down") + " (" + linksText() + ")");
+  }
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    Link &L = links[i];
+    if (!L.dev.valid()) {
+      L.wasLive = false;
+      L.missSince = 0;
+      continue;
+    }
+    bool live = L.st == Link::Live;
+    if (live && !L.wasLive) evLog(unitText(L) + ": connected (" + linksText() + ")");
+    if (!live && L.wasLive) evLog(unitText(L) + ": lost, code " + String(L.lastLost) + " r" + L.nRead + " (" + linksText() + ")");
+    L.wasLive = live;
+    if (live) {
+      L.missSince = 0;
+      continue;
+    }
+    if (!L.missSince) {
+      L.missSince = L.missLogAt = max<uint32_t>(1, millis());
+      continue;
+    }
+    // after 1 min, then every 10 min
+    bool first = L.missLogAt == L.missSince;
+    if (millis() - L.missLogAt < (first ? 60000 : 600000)) continue;
+    L.missLogAt = millis();
+    evLog(unitText(L) + ": away " + String((millis() - L.missSince) / 60000) + " min, " +
+          (seenLately(L) ? "heard but not connected" : "not heard") + " c" + L.nConn + " k" + L.nKey + " h" + L.nHs + " l" +
+          L.nLost + ":" + L.lastLost + " f" + L.nFail + ":" + L.lastFail + " (" + linksText() + ")");
   }
 }
 
@@ -1796,8 +1879,25 @@ static void bleStep() {
     if (links[i].st == Link::Live) anyConnected = true;
     if (links[i].st == Link::Handshake) anyHandshake = true;
   }
+  linkHistory();
+  uint32_t missing = 0;  // the most recently lost unit that is not heard: how long, ms
+  for (int i = 0; i < MAX_SLOTS; i++) {
+    Link &L = links[i];
+    if (!L.dev.valid() || L.st != Link::Off || !L.missSince || seenLately(L)) continue;
+    uint32_t t = max<uint32_t>(1, millis() - L.missSince);
+    if (!missing || t < missing) missing = t;
+  }
   if (anyHandshake) stopScan();
-  else if (needScan) startScan(!anyConnected || (listOpen && listPage == PAGE_NEAR) || remoteNear);
+  else if (needScan) {
+    bool full = !anyConnected || (listOpen && listPage == PAGE_NEAR) || remoteNear;
+    // With many units connected the light scan can miss a unit for a long time:
+    // listen half the time for 3 s, every 30 s (every 2 min after 10 min).
+    static uint32_t burstAt = 0;
+    uint32_t every = missing && missing < 600000 ? 30000 : 120000;
+    if (missing && millis() - burstAt >= every) burstAt = millis();
+    bool burst = missing && burstAt && millis() - burstAt < 3000;
+    startScan(full ? 1 : burst ? 2 : 0);
+  }
   else stopScan();
 
   // write energy totals now and then (and right away after a 100 % reset)
@@ -2935,7 +3035,6 @@ static uint32_t pairUntil = 0;
 static String pairTab5;   // the Tab5 this CoreS3 belongs to (saved; empty = on its own)
 static int pairNum = 0;   // child number from that Tab5 (bluetti<N>.local), 0 = none
 static String pairKey;    // 32 hex, shared with that Tab5
-static volatile bool linkUp = false;  // a Tab5 is connected
 static uint16_t linkConn = 0xFFFF;
 static String linkNonce;
 static uint32_t linkSeq = 0;
@@ -3465,7 +3564,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-23c"
+#define FW_VER "2026-12-23d"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
