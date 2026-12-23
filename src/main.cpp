@@ -2047,7 +2047,7 @@ static void bleStep() {
           if (f >= 0) L.dev.type = found[f].type;
         }
         if (!fresh) {
-          if (strcmp(L.conn, "SEARCHING") != 0) setConn(L, "SEARCHING");
+          if (strcmp(L.conn, "SEARCHING") != 0 && !(L.lastFail == 519 && linkUp && !due(L.retryAt))) setConn(L, "SEARCHING");
           break;
         }
         if (!due(L.retryAt)) break;
@@ -2059,9 +2059,13 @@ static void bleStep() {
           setConn(L, "PAIRING");
           setSt(L, Link::Handshake);
         } else {
-          setConn(L, "SEARCHING");
+          // 519 = the chip has no link left: 9 with the units alone, but 8 once it has
+          // advertised for a Tab5 (measured by masapp: 7 units + the Tab5, the 8th
+          // unit refused 187 times). Say so, and look again once a minute.
+          bool noRoom = L.lastFail == 519 && linkUp;
+          setConn(L, noRoom ? "NO LINK LEFT" : "SEARCHING");
           // held by another device: each try costs the others 5 s
-          L.retryAt = millis() + (L.failStreak >= 4 ? 20000 : 3000);
+          L.retryAt = millis() + (noRoom ? 60000 : L.failStreak >= 4 ? 20000 : 3000);
         }
         break;
       }
@@ -2148,7 +2152,7 @@ static const int TOUCH_HOLD_MS[3] = {0, 60, 120};
 // habit of pressing below the target is taken out this way. Saved ("ui" tdx/tdy).
 static int touchDx = 0, touchDy = 0;
 static const char *const JA[][2] = {
-    {"CONNECTED", "接続中"}, {"CONNECTING", "つないでいます"}, {"CONNECTING...", "つないでいます"}, {"VIA TAB5", "Tab5 経由"}, {"ALWAYS ON", "常にオン"}, {"UPDATING OVER WI-FI", "Wi-Fi で更新します"}, {"NO WI-FI: NOT UPDATED", "Wi-Fi がなく更新できません"}, {"SEARCHING", "検索中"},
+    {"CONNECTED", "接続中"}, {"CONNECTING", "つないでいます"}, {"CONNECTING...", "つないでいます"}, {"NO LINK LEFT", "枠なし（Tab5 と7台まで）"}, {"VIA TAB5", "Tab5 経由"}, {"ALWAYS ON", "常にオン"}, {"UPDATING OVER WI-FI", "Wi-Fi で更新します"}, {"NO WI-FI: NOT UPDATED", "Wi-Fi がなく更新できません"}, {"SEARCHING", "検索中"},
     {"RECONNECTING", "再接続中"}, {"READ ERROR", "読み取りエラー"}, {"NOT CONNECTED", "未接続"}, {"BUSY?", "使用中?"},
     {"PAIRING", "ペアリング中"}, {"OFF", "オフ"}, {"ON", "オン"}, {"BACK", "戻る"}, {"DONE", "完了"},
     {"REGISTERED", "登録"}, {"EMPTY  (tap to add)", "空き（タップで追加）"}, {"+ ADD", "+ 追加"}, {"DEL", "削除"}, {"REGISTERED TO TAB5", "Tab5 に登録しました"}, {"TOUCH", "タッチ"}, {"RESET", "リセット"}, {"NEARBY", "近くの号機"}, {"WIFI ON", "オン"}, {"WIFI OFF", "オフ"},
@@ -3733,7 +3737,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-23j"
+#define FW_VER "2026-12-23k"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
