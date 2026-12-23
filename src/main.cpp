@@ -407,6 +407,17 @@ static String bbName(int slot, int code) {
 static String wname(int k) { return String("network ") + (k + 1) + (k == wifiPrefNet() && wifiPref >= 2 ? " (preferred)" : ""); }
 static volatile uint32_t wifiJoinUntil = 0;  // joining a network that is in range: the units wait with scans and connects
 static bool wifiSetup = false;  // setup access point running (not saved)
+// While a Tab5 holds the Bluetooth link the CoreS3 needs no Wi-Fi of its own: the
+// Tab5 passes on its logs and sets its clock. The two share one radio, so with
+// Wi-Fi resting all of it goes to the units. (user's idea, 2026-12-23)
+static bool wifiVia = true;      // rest while linked (saved); false = Wi-Fi always on
+static bool wifiResting = false;
+static volatile bool viaTab5 = false;  // this Tab5 can do it (it said so over the link)
+static uint32_t viaSince = 0;    // linked like that since
+static uint32_t wifiAwakeUntil = 0;    // no rest until then (firmware update asked from the Tab5)
+static volatile bool fwWant = false;
+static uint32_t wfLostAt = 0, wfKickAt = 0, wfSeekAt = 0;  // joining: see wifiLoop
+static bool wfSeeking = false;
 
 static void loadWifi() {
   Preferences p;
@@ -417,6 +428,7 @@ static void loadWifi() {
   wifiPass2 = p.getString("pass2", "");
   wifiPref = constrain((int)p.getUChar("pref", 0), 0, 3);
   wifiOn = p.getBool("on", false);
+  wifiVia = p.getBool("via", true);
   p.end();
 }
 static void saveWifi() {
@@ -428,6 +440,7 @@ static void saveWifi() {
   p.putString("pass2", wifiPass2);
   p.putUChar("pref", (uint8_t)wifiPref);
   p.putBool("on", wifiOn);
+  p.putBool("via", wifiVia);
   p.end();
   sdSettingsDirty = true;
 }
@@ -464,6 +477,7 @@ static const char *wifiStateText() {
   if (wifiSetup) return "SETUP MODE";
   if (!wifiAny()) return "NOT SET";
   if (!wifiOn) return "OFF";
+  if (wifiResting) return "VIA TAB5";
   return wifiConnected() ? "CONNECTED" : "CONNECTING...";
 }
 
@@ -2134,7 +2148,7 @@ static const int TOUCH_HOLD_MS[3] = {0, 60, 120};
 // habit of pressing below the target is taken out this way. Saved ("ui" tdx/tdy).
 static int touchDx = 0, touchDy = 0;
 static const char *const JA[][2] = {
-    {"CONNECTED", "接続中"}, {"CONNECTING", "つないでいます"}, {"CONNECTING...", "つないでいます"}, {"SEARCHING", "検索中"},
+    {"CONNECTED", "接続中"}, {"CONNECTING", "つないでいます"}, {"CONNECTING...", "つないでいます"}, {"VIA TAB5", "Tab5 経由"}, {"ALWAYS ON", "常にオン"}, {"UPDATING OVER WI-FI", "Wi-Fi で更新します"}, {"NO WI-FI: NOT UPDATED", "Wi-Fi がなく更新できません"}, {"SEARCHING", "検索中"},
     {"RECONNECTING", "再接続中"}, {"READ ERROR", "読み取りエラー"}, {"NOT CONNECTED", "未接続"}, {"BUSY?", "使用中?"},
     {"PAIRING", "ペアリング中"}, {"OFF", "オフ"}, {"ON", "オン"}, {"BACK", "戻る"}, {"DONE", "完了"},
     {"REGISTERED", "登録"}, {"EMPTY  (tap to add)", "空き（タップで追加）"}, {"+ ADD", "+ 追加"}, {"DEL", "削除"}, {"REGISTERED TO TAB5", "Tab5 に登録しました"}, {"TOUCH", "タッチ"}, {"RESET", "リセット"}, {"NEARBY", "近くの号機"}, {"WIFI ON", "オン"}, {"WIFI OFF", "オフ"},
@@ -2473,7 +2487,7 @@ static void drawMainHeader() {
   // Wi-Fi fan to the left of the Bluetooth dot: green = connected,
   // amber = connecting, blue = setup access point. Hidden when Wi-Fi is off.
   if (wifiOn || wifiSetup) {
-    uint16_t wc = wifiConnected() ? C_GREEN : wifiSetup ? C_BLUE : C_AMBER;
+    uint16_t wc = wifiConnected() ? C_GREEN : (wifiSetup || wifiResting) ? C_BLUE : C_AMBER;
     int wx = dotX - 16, wy = 21;  // the fan's point
     canvas.fillCircle(wx, wy - 1, 1, wc);
     canvas.fillArc(wx, wy, 5, 4, 225, 315, wc);
@@ -3207,6 +3221,7 @@ class SrvCb : public NimBLEServerCallbacks {
     linkUp = false;
     linkConn = 0xFFFF;
     linkNonce = "";
+    viaTab5 = false;
     if (paired() || pairPhase) advStart();  // be findable again
     requestRender();
   }
@@ -3352,6 +3367,30 @@ static String urlDec(const String &s) {  // %XX and + from the Tab5's requests
   return o;
 }
 static String settingsCall(const String &route, const String &q, int slot);
+static String statusText();
+static void clockSet(time_t e, const char *from);
+static bool clockValid();
+// The log for the Tab5, a piece per request: "T <total>\n" and the text from o on.
+// o = 0 takes a new copy (status and the events since the start).
+static String logPart(int o) {
+  static char *buf = nullptr;
+  static int len = 0;
+  const int PART = 1800;
+  if (o <= 0) {
+    o = 0;
+    String st = statusText() + "\n==== events ====\n";
+    if (!buf) buf = (char *)ps_malloc(EVRAM_CAP + 4096);
+    if (!buf) return "T 0\n";
+    Lock l;
+    len = min((int)st.length(), 4000);
+    memcpy(buf, st.c_str(), len);
+    if (evRamLen) memcpy(buf + len, evRam, evRamLen);
+    len += evRamLen;
+  }
+  String out = "T " + String(len) + "\n";
+  if (buf && o < len) out.concat(buf + o, (unsigned)min(PART, len - o));
+  return out;
+}
 // The same answers as the web API, for requests over the Tab5 link
 static String apiCall(const String &path) {
   int qm = path.indexOf('?');
@@ -3373,6 +3412,28 @@ static String apiCall(const String &path) {
   if (route == "/api/cfg" || route.startsWith("/api/set") || route == "/api/near" || route == "/api/reg" ||
       route == "/api/del")
     return settingsCall(route, q, slot);
+  if (route == "/api/via") {  // a Tab5 that passes on logs and time; e = its clock
+    viaTab5 = qArg(q, "on") == "1";
+    time_t e = (time_t)qArg(q, "e").toInt();
+    if (e > 1700000000 && (!clockValid() || labs((long)(e - time(nullptr))) > 5)) clockSet(e, "Tab5");
+    return "ok";
+  }
+  if (route == "/api/log") return logPart(qArg(q, "o").toInt());
+  if (route == "/api/fw") {  // update over Wi-Fi: it is switched on for this
+    if (!wifiAny()) return "no network set on the CoreS3";
+    fwWant = true;
+    wifiAwakeUntil = millis() + 180000;
+    if (!wifiOn) {
+      wifiOn = true;
+      saveWifi();
+      wifiApplyAt = millis() + 500;
+    }
+    evLog("update: asked from the Tab5");
+    flash = "UPDATING OVER WI-FI";
+    flashUntil = millis() + 8000;
+    requestRender();
+    return "ok";
+  }
   if (route == "/api/tab5") {  // the Tab5 says where its page is (its name may not be bluetti.local)
     String u = qArg(q, "url");
     if (u.startsWith("http://") && u.length() < 64) tab5Url = u;
@@ -3470,7 +3531,7 @@ static void renderWifi() {
   drawHeaderButton(R_WIFI_SETUP, wifiSetup ? "STOP SETUP" : "SETUP", wifiSetup ? C_AMBER : C_OFF,
                    wifiSetup ? C_BG : C_TEXT);
   bool canOn = wifiAny();
-  drawHeaderButton(R_WIFI_ONOFF, wifiOn ? "WIFI ON" : "WIFI OFF", wifiOn ? C_GREEN : C_OFF,
+  drawHeaderButton(R_WIFI_ONOFF, wifiOn ? (paired() && !wifiVia ? "ALWAYS ON" : "WIFI ON") : "WIFI OFF", wifiOn ? C_GREEN : C_OFF,
                    wifiOn ? C_BG : (canOn ? C_TEXT : C_SUB));
   drawHeaderButton(R_WIFI_TAB5, pairPhase == 2 ? "OK?" : pairPhase == 1 ? "WAITING" : "TAB5",
                    pairPhase == 2 ? C_AMBER : pairPhase == 1 ? C_BLUE : linkUp ? C_GREEN : C_OFF,
@@ -3672,7 +3733,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-23i"
+#define FW_VER "2026-12-23j"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -4688,6 +4749,10 @@ static void wifiBegin(int k) {
   evLog("wifi: connecting to " + wname(k));
 }
 static void wifiApply() {
+  wifiResting = false;
+  viaSince = 0;
+  wfSeeking = false;
+  wfLostAt = 0;
   WiFi.setHostname(MDNS_NAME);
   bool canJoin = wifiOn && netSsid(wifiStartNet()).length();
   if (wifiSetup) {
@@ -4726,6 +4791,51 @@ static const char *wreason(int r) {
   }
 }
 
+// Wi-Fi rests a minute after a Tab5 took over, and comes back 2 min after it went.
+static void wifiViaTick() {
+  static uint32_t goneAt = 0;
+  bool awake = wifiAwakeUntil && !due(wifiAwakeUntil);
+  if (wifiAwakeUntil && !awake) {
+    wifiAwakeUntil = 0;
+    if (fwWant) {
+      fwWant = false;
+      evLog("update: no Wi-Fi within 3 min, not updated");
+      showFlash("NO WI-FI: NOT UPDATED");
+    }
+  }
+  ota_state_t os = bluetti_ota_state();
+  bool busy = os == OTA_CHECKING || os == OTA_UPDATING || os == OTA_DONE || logSendReq || wifiApplyAt;
+  bool must = !wifiVia || !wifiOn || wifiSetup || !paired() || awake || busy;
+  if (viaTab5 && linkUp && !must) {
+    goneAt = 0;
+    if (!viaSince) viaSince = max<uint32_t>(1, millis());
+    if (!wifiResting && webStarted && millis() - viaSince > 60000) {
+      evLog("wifi: resting, the Tab5 does its work over Bluetooth");
+      if (mdnsStarted) MDNS.end();
+      mdnsStarted = false;
+      mdnsUsed = "";
+      WiFi.disconnect(true);
+      WiFi.mode(WIFI_OFF);
+      lastWifiStatus = WL_DISCONNECTED;
+      wifiJoinUntil = 0;
+      wifiResting = true;
+      requestRender();
+    }
+    return;
+  }
+  viaSince = 0;
+  if (!wifiResting) {
+    goneAt = 0;
+    return;
+  }
+  if (!goneAt) goneAt = max<uint32_t>(1, millis());
+  if (must || millis() - goneAt > 120000) {
+    evLog(must ? "wifi: on again" : "wifi: on again, no Tab5 for 2 min");
+    goneAt = 0;
+    wifiApply();
+    requestRender();
+  }
+}
 static void wifiLoop() {
   static bool evHooked = false;
   if (!evHooked) {
@@ -4739,9 +4849,15 @@ static void wifiLoop() {
     wifiApply();
     requestRender();
   }
-  if (!webStarted) return;
+  wifiViaTick();
+  if (!webStarted || wifiResting) return;
   web.handleClient();
   wl_status_t ws = WiFi.status();
+  if (fwWant && ws == WL_CONNECTED) {  // asked from the Tab5
+    fwWant = false;
+    evLog("update: started from the Tab5");
+    bluetti_ota_apply();
+  }
   if (mdnsRestart) {  // the name changed (registered to / released from a Tab5)
     mdnsRestart = false;
     if (mdnsStarted) MDNS.end();
@@ -4789,33 +4905,31 @@ static void wifiLoop() {
   // on "connecting". If the link is down for 20 s, restart the connection
   // ourselves (the other saved network when the choice allows), then again
   // every 30 s until it comes back.
-  static uint32_t lostAt = 0, kickAt = 0, seekAt = 0;
-  static bool seeking = false;
   if (ws == WL_CONNECTED) wifiJoinUntil = 0;
   if (ws == WL_CONNECTED || wifiSetup || !wifiOn || !wifiAny()) {
-    lostAt = 0;
-  } else if (!lostAt) {
-    lostAt = millis();
-  } else if (!seeking && millis() - lostAt > 20000 && millis() - kickAt > 30000) {
-    kickAt = millis();
+    wfLostAt = 0;
+  } else if (!wfLostAt) {
+    wfLostAt = millis();
+  } else if (!wfSeeking && millis() - wfLostAt > 20000 && millis() - wfKickAt > 30000) {
+    wfKickAt = millis();
     wifiFails++;
     int r = wifiLastReason;
     if (wifiFails <= 3 || wifiFails % 20 == 0)
       evLog("wifi: " + wname(wifiCur) + " not joined (" + wreason(r) + " " + String(r) + ") try " + String(wifiFails));
     WiFi.disconnect(false);  // a scan is refused while a join is running
-    seeking = WiFi.scanNetworks(true, false, false, 120) == WIFI_SCAN_RUNNING;
-    seekAt = millis();
-    if (!seeking) wifiBegin(wifiPref >= 2 && netSsid(wifiCur ^ 1).length() ? wifiCur ^ 1 : wifiCur);
+    wfSeeking = WiFi.scanNetworks(true, false, false, 120) == WIFI_SCAN_RUNNING;
+    wfSeekAt = millis();
+    if (!wfSeeking) wifiBegin(wifiPref >= 2 && netSsid(wifiCur ^ 1).length() ? wifiCur ^ 1 : wifiCur);
   }
   // Which saved network is in range? At home the car's router is not: no point in
   // trying it (each try kept the home one waiting). Both in range: take turns.
   // Neither: take turns too (an iPhone hotspot can hide until it is asked for).
-  if (seeking && (wifiSetup || !wifiOn)) seeking = false;  // switched off or to setup meanwhile
-  if (seeking) {
+  if (wfSeeking && (wifiSetup || !wifiOn)) wfSeeking = false;  // switched off or to setup meanwhile
+  if (wfSeeking) {
     int n = WiFi.scanComplete();
-    if (ws == WL_CONNECTED || (n == WIFI_SCAN_RUNNING && millis() - seekAt > 10000)) n = 0;
+    if (ws == WL_CONNECTED || (n == WIFI_SCAN_RUNNING && millis() - wfSeekAt > 10000)) n = 0;
     if (n != WIFI_SCAN_RUNNING) {
-      seeking = false;
+      wfSeeking = false;
       int rssi[2] = {-127, -127};
       for (int i = 0; i < n; i++)
         for (int k = 0; k < 2; k++)
@@ -4828,7 +4942,7 @@ static void wifiLoop() {
           evLog("wifi: in range: network 1 " + (rssi[0] > -127 ? String(rssi[0]) : String("no")) + ", network 2 " +
                 (rssi[1] > -127 ? String(rssi[1]) : String("no")) + " (" + linksText() + ")");
         if (rssi[k] > -127) wifiJoinUntil = millis() + 12000;
-        kickAt = millis();
+        wfKickAt = millis();
         wifiBegin(k);
       }
     }
@@ -4972,7 +5086,13 @@ static void listTap(int x, int y) {
         flashUntil = millis() + 3000;
       } else {
         sndTap();
-        wifiOn = !wifiOn;
+        // registered to a Tab5: on (rests while linked) -> always on -> off
+        if (paired() && wifiOn && wifiVia) {
+          wifiVia = false;
+        } else {
+          wifiOn = !wifiOn;
+          wifiVia = true;
+        }
         saveWifi();
         wifiApply();
       }
@@ -5506,6 +5626,7 @@ static String settingsText() {
   s += "wifi.ssid2=" + wifiSsid2 + "\n";
   s += "wifi.pass2=" + wifiPass2 + "\n";
   s += "wifi.pref=" + String(wifiPref) + "\n";
+  s += "wifi.via=" + String(wifiVia ? 1 : 0) + "\n";
   for (int k = 0; k < SC_MAX; k++) {
     if (!scUrl[k].length()) continue;
     s += "shortcut" + String(k + 1) + ".name=" + scName[k] + "\n";
@@ -5621,6 +5742,7 @@ static bool sdRestore() {
     wifiPass2 = kvGet(kv, "wifi.pass2");
     wifiPref = constrain((int)kvGet(kv, "wifi.pref", "0").toInt(), 0, 3);
     wifiOn = kvGet(kv, "wifi.on", "0") == "1";
+    wifiVia = kvGet(kv, "wifi.via", "1") == "1";
     saveWifi();
   }
   for (int k = 0; k < SC_MAX; k++) {
@@ -6117,7 +6239,8 @@ static void handleSettingsForm() {
          return o;
        }() + "</select><p class=s>優先の方が見えなくなったらもう一方へ、戻ってきたら 30 秒以内に優先の方へ切り替えます。</p>"
        "<label><input type=checkbox name=wifion value=1" +
-       String(wifiOn ? " checked" : "") + "> Wi-Fi を使う</label>";
+       String(wifiOn ? " checked" : "") + "> Wi-Fi を使う</label><label><input type=checkbox name=wvia value=1" + String(wifiVia ? " checked" : "") +
+       "> Tab5 とつながっている間は Wi-Fi を止める（ログと時計は Tab5 が代わりにします）</label>";
   h += "<h3>追加のショートカット</h3><p class=s>標準の「電源」ショートカットのほかに配りたいものがあれば、iCloud の共有リンクを登録します。</p>";
   for (int k = 0; k < SC_MAX; k++) {
     String n = String(k + 1);
@@ -6195,6 +6318,11 @@ static void handleSettingsSave() {
   bool on = web.arg("wifion") == "1";
   String ss2 = web.arg("ssid2");
   ss2.trim();
+  bool via = web.arg("wvia") == "1";
+  if (via != wifiVia) {
+    wifiVia = via;
+    saveWifi();
+  }
   int pref = constrain((int)web.arg("wpref").toInt(), 0, 3);
   if ((ss.length() || ss2.length()) &&
       (ss != wifiSsid || web.arg("pass").length() || ss2 != wifiSsid2 || web.arg("pass2").length() || on != wifiOn || pref != wifiPref)) {
