@@ -317,10 +317,30 @@ static const char *SD_EVENTS = "/bluetti/logs/events.txt", *SD_EVENTS_OLD = "/bl
 static const char *SD_ENERGY = "/bluetti/energy.txt";
 static const char *SD_LOGDIR = "/bluetti/log";
 static String clockText(const char *fmt);
+// The same lines since the start, also without a card: the last 48 KB, in PSRAM
+// (in the log ZIP as logs/events-now.txt).
+static char *evRam = nullptr;
+static size_t evRamLen = 0;
+static const size_t EVRAM_CAP = 48 * 1024;
+static void evRamAdd(const String &t) {  // under Lock
+  if (!evRam && !(evRam = (char *)ps_malloc(EVRAM_CAP))) return;
+  size_t k = t.length() + 1;
+  if (k > 1024) return;
+  if (evRamLen + k > EVRAM_CAP) {  // drop the older half, from a line start
+    size_t cut = EVRAM_CAP / 2;
+    while (cut < evRamLen && evRam[cut - 1] != '\n') cut++;
+    memmove(evRam, evRam + cut, evRamLen - cut);
+    evRamLen -= cut;
+  }
+  memcpy(evRam + evRamLen, t.c_str(), k - 1);
+  evRam[evRamLen + k - 1] = '\n';
+  evRamLen += k;
+}
 static void evLog(const String &line) {
   String t = clockText("%Y-%m-%d %H:%M:%S") + " " + line;
   Serial.println("[event] " + line);
   Lock l;
+  evRamAdd(t);
   if (evPending.size() < 64) evPending.push_back(t);
 }
 // ---- black box, as on the Tab5: what each part was doing, kept in RTC memory
@@ -3565,7 +3585,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-23d"
+#define FW_VER "2026-12-23e"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -4042,12 +4062,16 @@ static String statusText() {
   t += "up " + String(millis() / 60000) + " min, heap " + String(ESP.getFreeHeap()) + " (min " + String(ESP.getMinFreeHeap()) +
        "), psram " + String(ESP.getFreePsram()) + "\n";
   t += "reset reason " + String((int)esp_reset_reason()) + ", wifi " + wifiStateText() + " " + wname(wifiCur) + "\n";
+  t += String("SD card: ") + (sdOk ? "ready" : "NOT READY (no card, or it cannot be read)") + ", " + linksText() + ", max " +
+       String(slotLimit) + "\n";
   Lock l;
   for (int i = 0; i < MAX_SLOTS; i++) {
     if (!slots[i].valid()) continue;
     const Link &L = links[i];
     t += String(i + 1) + ": " + deviceLabel(slots[i]) + " " + L.status.model + " " + L.conn + " conn " + String(L.nConn) +
-         " fail " + String(L.nFail) + " lost " + String(L.nLost) + " soc " + String(L.status.soc) + "\n";
+         " fail " + String(L.nFail) + ":" + String(L.lastFail) + " lost " + String(L.nLost) + ":" + String(L.lastLost) + " key " +
+         String(L.nKey) + " handshake " + String(L.nHs) + " read " + String(L.nRead) + " merged " + String((int)L.mergeA) +
+         " soc " + String(L.status.soc) + "\n";
   }
   return t;
 }
@@ -4060,6 +4084,18 @@ static void buildLogZip(ZipW &z) {
     if (f && !f.isDirectory()) z.addFile(name, f);
     if (f) f.close();
   };
+  {
+    char *c = nullptr;
+    size_t n = 0;
+    {
+      Lock l;
+      if (evRamLen && (c = (char *)ps_malloc(evRamLen))) memcpy(c, evRam, n = evRamLen);
+    }
+    if (c) {
+      z.addMem("logs/events-now.txt", (const uint8_t *)c, n, time(nullptr));
+      free(c);
+    }
+  }
   addPath(SD_EVENTS, "logs/events.txt");
   addPath(SD_EVENTS_OLD, "logs/events.old");
   addPath(SD_ENERGY, "energy.txt");
