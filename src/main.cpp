@@ -1930,6 +1930,21 @@ static void linkHistory() {
 
 // One pass over everything: commands, scanning, and each registered station.
 static void bleStep() {
+  // Firmware download: the radio is for the Wi-Fi alone. With 8 units connected
+  // it used to break off half way. The units come back after the restart, or
+  // here when the download failed. The link to the Tab5 stays.
+  if (bluetti_ota_state() == OTA_UPDATING || bluetti_ota_state() == OTA_DONE) {
+    stopScan();
+    for (int i = 0; i < MAX_SLOTS; i++)
+      if (links[i].client && links[i].client->isConnected()) links[i].client->disconnect();
+    for (int i = 0; i < MAX_SLOTS; i++) {
+      if (links[i].st == Link::Off) continue;
+      dropLink(links[i]);
+      setConn(links[i], "SEARCHING");
+    }
+    delay(200);
+    return;
+  }
   Cmd cmd;
   if (xQueueReceive(cmdQueue, &cmd, 0) == pdTRUE) {
     handleCmd(cmd);
@@ -2028,7 +2043,8 @@ static void bleStep() {
           setSt(L, Link::Handshake);
         } else {
           setConn(L, "SEARCHING");
-          L.retryAt = millis() + 3000;
+          // held by another device: each try costs the others 5 s
+          L.retryAt = millis() + (L.failStreak >= 4 ? 20000 : 3000);
         }
         break;
       }
@@ -3653,7 +3669,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-23g"
+#define FW_VER "2026-12-23h"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
