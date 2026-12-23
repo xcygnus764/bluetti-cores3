@@ -2759,7 +2759,7 @@ static int regMaxScroll() {
   int h = (regRows() + 1) * REG_ROW - (LIST_BOT - REG_TOP);  // +1: the MAX row
   return h > 0 ? h : 0;
 }
-static const int MAXROW_MINUS_X = 150, MAXROW_PLUS_X = 252, MAXROW_BTN_W = 56;
+static const int MAXROW_MINUS_X = 188, MAXROW_PLUS_X = 252, MAXROW_BTN_W = 56;
 static bool regDiag = false;  // tap "MAX n" to swap the rows' buttons for connection counts
 
 // Registered stations (drag to scroll): tap = show on the main screen,
@@ -3465,7 +3465,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-23b"
+#define FW_VER "2026-12-23c"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
