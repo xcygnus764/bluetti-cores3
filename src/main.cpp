@@ -625,6 +625,7 @@ struct Link {
   uint32_t missSince = 0, missLogAt = 0;  // not connected since / last said so in EVENTS
   bool wasLive = false;
 };
+static String deviceLabel(const Device &d);  // the model, without the serial number
 static Link links[MAX_SLOTS];  // links[i] serves slots[i]
 static volatile bool linkUp = false;  // a Tab5 is connected
 
@@ -1210,7 +1211,7 @@ static void poll(Link &L) {
     okA = readRegisters(L, 100, 20, a);  // 102 SOC, 110.. model
     if (okA && L.mergeA >= 0 && L.sessionHasData && ++L.mergeFail >= 2) {
       L.mergeA = -1;
-      evLog("No." + String((int)(&L - links) + 1) + " " + L.dev.name + ": R100-147 in one read refused, separate reads");
+      evLog("No." + String((int)(&L - links) + 1) + " " + deviceLabel(L.dev) + ": R100-147 in one read refused, separate reads");
     }
   }
   bool skip = !okA && !L.sessionHasData;    // a fresh session that can't answer is dead
@@ -1447,7 +1448,7 @@ static String linksText() {  // "7 units + Tab5"
   for (int i = 0; i < MAX_SLOTS; i++) n += links[i].dev.valid() && links[i].st == Link::Live;
   return String(n) + (n == 1 ? " unit" : " units") + (linkUp ? " + Tab5" : ", no Tab5");
 }
-static String unitText(const Link &L) { return "No." + String((int)(&L - links) + 1) + " " + L.dev.name; }
+static String unitText(const Link &L) { return "No." + String((int)(&L - links) + 1) + " " + deviceLabel(L.dev); }
 static int scanDuty = -1;  // 0 = light, 1 = full, -1 = not scanning
 static void startScan(int want) {  // 0 light, 1 full, 2 half the time (short bursts, see bleStep)
   NimBLEScan *scan = NimBLEDevice::getScan();
