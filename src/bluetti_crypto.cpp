@@ -74,6 +74,32 @@ void BluettiCrypto::reset() {
   buf_.clear();
   haveUnsecureKey_ = false;
   haveSecureKey_ = false;
+  myReply_.clear();
+  // made before the unit starts talking: it does not have to wait for this
+  havePair_ = mbedtls_ecp_gen_keypair(&ecc_->grp, &ecc_->myD, &ecc_->myQ, rng, nullptr) == 0;
+}
+
+// Device pubkey signature: ECDSA-SHA256(pub || unsecureIv) with K2.
+bool BluettiCrypto::verifyPeer() {
+  uint8_t hash[32];
+  uint8_t signedData[80];
+  memcpy(signedData, peerPub_, 64);
+  memcpy(signedData + 64, unsecureIv_, 16);
+  mbedtls_sha256_ret(signedData, 80, hash, 0);
+  mbedtls_ecp_point k2;
+  mbedtls_mpi r, s;
+  mbedtls_ecp_point_init(&k2);
+  mbedtls_mpi_init(&r);
+  mbedtls_mpi_init(&s);
+  mbedtls_ecp_point_read_binary(&ecc_->grp, &k2, PUBLIC_KEY_K2, 65);
+  mbedtls_mpi_read_binary(&r, peerSig_, 32);
+  mbedtls_mpi_read_binary(&s, peerSig_ + 32, 32);
+  int rc = mbedtls_ecdsa_verify(&ecc_->grp, hash, 32, &k2, &r, &s);
+  mbedtls_ecp_point_free(&k2);
+  mbedtls_mpi_free(&r);
+  mbedtls_mpi_free(&s);
+  if (rc != 0) log_e("device pubkey signature invalid (%d)", rc);
+  return rc == 0;
 }
 
 Bytes BluettiCrypto::aesEncrypt(const Bytes &plain, const uint8_t *key, size_t keyBits,
@@ -139,6 +165,13 @@ BluettiCrypto::Result BluettiCrypto::feed(const uint8_t *data, size_t len, Bytes
     return Result::None;
   }
 
+  // A key exchange message the unit repeated just before it saw our answer: it
+  // has no IV seed, so its length gives it away. Not data of the new session.
+  if (haveSecureKey_ && buf_.empty() && len >= 18 && len == 2 + ((((size_t)data[0] << 8) | data[1]) + 15) / 16 * 16) {
+    log_i("late key exchange message, ignored");
+    return Result::None;
+  }
+
   buf_.insert(buf_.end(), data, data + len);
   if (buf_.size() < 2) return Result::None;
   size_t dataLen = (buf_[0] << 8) | buf_[1];
@@ -171,7 +204,10 @@ BluettiCrypto::Result BluettiCrypto::handleKex(const uint8_t *msg, size_t len, B
     case CHALLENGE: {
       if (dLen != 4) return Result::Error;
       uint8_t rev[4] = {d[3], d[2], d[1], d[0]};
-      mbedtls_md5_ret(rev, 4, unsecureIv_);
+      uint8_t iv[16];
+      mbedtls_md5_ret(rev, 4, iv);
+      if (memcmp(iv, unsecureIv_, 16)) myReply_.clear();  // a new challenge: sign again
+      memcpy(unsecureIv_, iv, 16);
       for (int i = 0; i < 16; i++) unsecureKey_[i] = unsecureIv_[i] ^ LOCAL_AES_KEY[i];
       haveUnsecureKey_ = true;
       haveSecureKey_ = false;
@@ -187,35 +223,23 @@ BluettiCrypto::Result BluettiCrypto::handleKex(const uint8_t *msg, size_t len, B
 
     case PEER_PUBKEY: {
       if (dLen != 128) return Result::Error;
-      memcpy(peerPub_, d, 64);
-
-      // Verify device pubkey signature: ECDSA-SHA256(pub || unsecureIv) with K2.
-      {
-        uint8_t hash[32];
-        uint8_t signedData[80];
-        memcpy(signedData, d, 64);
-        memcpy(signedData + 64, unsecureIv_, 16);
-        mbedtls_sha256_ret(signedData, 80, hash, 0);
-        mbedtls_ecp_point k2;
-        mbedtls_mpi r, s;
-        mbedtls_ecp_point_init(&k2);
-        mbedtls_mpi_init(&r);
-        mbedtls_mpi_init(&s);
-        mbedtls_ecp_point_read_binary(&ecc_->grp, &k2, PUBLIC_KEY_K2, 65);
-        mbedtls_mpi_read_binary(&r, d + 64, 32);
-        mbedtls_mpi_read_binary(&s, d + 96, 32);
-        int rc = mbedtls_ecdsa_verify(&ecc_->grp, hash, 32, &k2, &r, &s);
-        mbedtls_ecp_point_free(&k2);
-        mbedtls_mpi_free(&r);
-        mbedtls_mpi_free(&s);
-        if (rc != 0) {
-          log_e("device pubkey signature invalid (%d)", rc);
-          return Result::Error;
+      // The unit sends this again when our answer takes too long. A second key
+      // pair for the repeat left the two sides with different session keys
+      // (reads never answered, or garbage): same session, same answer.
+      if (!myReply_.empty()) {
+        if (!memcmp(peerPub_, d, 64)) {
+          log_i("peer pubkey repeated, already answered");
+          return Result::None;
         }
+        memcpy(peerPub_, d, 64);
+        memcpy(peerSig_, d + 64, 64);
+        out = myReply_;
+        return Result::Reply;
       }
+      memcpy(peerPub_, d, 64);
+      memcpy(peerSig_, d + 64, 64);  // checked before the key is used (PUBKEY_ACCEPTED): the unit waits here
 
-      // Ephemeral keypair.
-      mbedtls_ecp_gen_keypair(&ecc_->grp, &ecc_->myD, &ecc_->myQ, rng, nullptr);
+      if (!havePair_ && mbedtls_ecp_gen_keypair(&ecc_->grp, &ecc_->myD, &ecc_->myQ, rng, nullptr) != 0) return Result::Error;
       uint8_t myPub[65];
       size_t olen;
       mbedtls_ecp_point_write_binary(&ecc_->grp, &ecc_->myQ, MBEDTLS_ECP_PF_UNCOMPRESSED, &olen, myPub,
@@ -246,7 +270,8 @@ BluettiCrypto::Result BluettiCrypto::handleKex(const uint8_t *msg, size_t len, B
       b.insert(b.end(), myPub + 1, myPub + 65);
       b.insert(b.end(), sig, sig + 64);
       out = aesEncrypt(kexFrame(b), unsecureKey_, 128, unsecureIv_);
-      log_i("peer pubkey verified, sent ours");
+      myReply_ = out;
+      log_i("peer pubkey received, sent ours");
       return Result::Reply;
     }
     case PUBKEY_ACCEPTED: {
@@ -254,6 +279,7 @@ BluettiCrypto::Result BluettiCrypto::handleKex(const uint8_t *msg, size_t len, B
         log_e("pubkey rejected");
         return Result::Error;
       }
+      if (myReply_.empty() || !verifyPeer()) return Result::Error;
       uint8_t peer[65] = {0x04};
       memcpy(peer + 1, peerPub_, 64);
       mbedtls_ecp_point q;

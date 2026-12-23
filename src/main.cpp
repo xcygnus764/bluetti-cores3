@@ -680,6 +680,8 @@ struct Link {
   Energy energy;
   int8_t mergeA = 0;    // R100-147 in one read: 1 works, -1 this unit refuses it
   uint8_t mergeFail = 0;
+  uint8_t badSessions = 0;  // sessions in a row that never answered: wait longer before the next try
+  uint32_t triedAt = 0;     // last connect attempt (the longest waiting goes first)
   uint32_t missSince = 0, missLogAt = 0;  // not connected since / last said so in EVENTS
   bool wasLive = false;
 };
@@ -766,6 +768,14 @@ static void bleWrite(Link &L, const Bytes &b) {
     Serial.printf("[ble %s] write of %u bytes failed\n", L.dev.addr.c_str(), b.size());
 }
 
+// After sessions that never answered: 1, 4, 8, 16, 30 s, so that one difficult
+// unit does not keep the others waiting.
+static uint32_t retryWait(Link &L) {
+  if (L.sessionHasData) L.badSessions = 0;
+  else if (L.badSessions < 5) L.badSessions++;
+  static const uint32_t W[6] = {1000, 1000, 4000, 8000, 16000, 30000};
+  return W[L.badSessions];
+}
 static void dropLink(Link &L) {
   if (L.client && L.client->isConnected()) {
     L.client->disconnect();
@@ -774,7 +784,7 @@ static void dropLink(Link &L) {
   Lock l;
   L.st = Link::Off;
   L.busyAC = L.busyDC = false;
-  L.retryAt = millis() + 1000;
+  L.retryAt = millis() + retryWait(L);
   requestRender();
 }
 
@@ -1455,6 +1465,7 @@ static void pollFailed(Link &L, bool any) {
   // a fresh session gets two polls before it is given up on
   bool deadSession = !any && !L.sessionHasData && L.failedPolls >= 2;
   L.sessionHasData = L.sessionHasData || any;
+  if (!L.sessionHasData) L.nextPoll = millis() + 500;  // a new session that does not answer: find out soon
   if (deadSession || L.failedPolls >= MAX_FAILED_POLLS) {
     Serial.printf("[ble %s] reads keep failing, reconnecting\n", L.dev.addr.c_str());
     L.failedPolls = 0;
@@ -1571,6 +1582,9 @@ static bool doConnect(Link &L) {
   if (!L.client) {
     L.client = NimBLEDevice::createClient();
     L.client->setConnectTimeout(5);
+    // 50-80 ms between contacts (the default 30-50 ms fills the radio with 8
+    // units, the Tab5 and Wi-Fi on it), and 5 s without contact before a link ends
+    L.client->setConnectionParams(40, 64, 0, 500);
   }
   if (!L.client->connect(NimBLEAddress(L.dev.addr.c_str(), L.dev.type))) {
     L.nFail++;
@@ -1861,6 +1875,7 @@ static void reconcileLinks() {
       links[i].conn = "SEARCHING";
       links[i].retryAt = 0;
       links[i].mergeA = 0;
+      links[i].badSessions = 0;
       links[i].mergeFail = 0;
       links[i].wasLive = false;
       links[i].missSince = 0;
@@ -1931,7 +1946,7 @@ static void bleStep() {
   // scan while the list is open or any registered station is not connected;
   // no scan during a key exchange, and only a light scan while others are connected
   bool remoteNear = nearWantAt && millis() - nearWantAt < 15000;  // the Tab5 shows this CoreS3's NEARBY list
-  bool needScan = listOpen || remoteNear, anyConnected = false, anyHandshake = false;
+  bool needScan = listOpen || remoteNear, anyConnected = false, anyHandshake = false, anyFresh = false;
   for (int i = 0; i < MAX_SLOTS; i++) {
     if (!links[i].dev.valid()) continue;
     if (links[i].st == Link::Off) needScan = true;
@@ -1971,9 +1986,23 @@ static void bleStep() {
     }
   }
 
+  // Units that are connected are read first. Then at most one connect attempt
+  // (it can take 5 s) before they get their turn again: a unit that hears
+  // nothing for 11 s ends the link. No attempt while a new session has not
+  // answered its first read yet.
+  int cand = -1;
   for (int i = 0; i < MAX_SLOTS; i++) {
     Link &L = links[i];
     if (!L.dev.valid()) continue;
+    if (L.st == Link::Live && !L.sessionHasData && L.client && L.client->isConnected()) anyFresh = true;
+    if (L.st == Link::Off && due(L.retryAt) && seenLately(L) && (cand < 0 || (int32_t)(L.triedAt - links[cand].triedAt) < 0)) cand = i;
+  }
+  for (int k = 0; k <= MAX_SLOTS; k++) {
+    int i = k < MAX_SLOTS ? k : cand;  // the last round is the connect attempt
+    if (i < 0) break;
+    Link &L = links[i];
+    if (!L.dev.valid()) continue;
+    if (k == MAX_SLOTS && L.st != Link::Off) break;
     switch (L.st) {
       case Link::Off: {
         // connect once it has been seen advertising (connecting blind would
@@ -1990,8 +2019,9 @@ static void bleStep() {
           break;
         }
         if (!due(L.retryAt)) break;
-        if (anyHandshake) break;  // one key exchange at a time
+        if (k < MAX_SLOTS || anyHandshake || anyFresh) break;  // one key exchange at a time
         stopScan();
+        L.triedAt = millis();
         if (doConnect(L)) {
           anyHandshake = true;
           setConn(L, "PAIRING");
@@ -2015,7 +2045,7 @@ static void bleStep() {
           }
           setSt(L, Link::Off);
           setConn(L, "RECONNECTING");
-          L.retryAt = millis() + 1000;
+          L.retryAt = millis() + retryWait(L);
           break;
         }
         if (due(L.nextPoll)) {
@@ -2055,7 +2085,7 @@ static void keyTask(void *) {
         L.lastLost = L.client->getLastError();
         setSt(L, Link::Off);
         setConn(L, "SEARCHING");
-        L.retryAt = millis() + 1000;
+        L.retryAt = millis() + retryWait(L);
       } else if (!L.challengeSeen && millis() - L.stSince > CHALLENGE_WAIT_MS) {
         Serial.println("[ble] no challenge, assuming unencrypted device");
         L.nextPoll = millis();
@@ -3623,7 +3653,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-23f"
+#define FW_VER "2026-12-23g"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;

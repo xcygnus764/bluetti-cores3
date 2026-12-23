@@ -36,6 +36,7 @@ class BluettiCrypto {
   Bytes encrypt(const Bytes &plain);
 
  private:
+  bool verifyPeer();
   Result handleKex(const uint8_t *msg, size_t len, Bytes &out);
   Bytes aesEncrypt(const Bytes &plain, const uint8_t *key, size_t keyBits, const uint8_t *fixedIv);
   bool aesDecrypt(const uint8_t *frame, size_t len, Bytes &out);
@@ -47,6 +48,9 @@ class BluettiCrypto {
   uint8_t unsecureKey_[16];
   uint8_t secureKey_[32];
   uint8_t peerPub_[64];
+  uint8_t peerSig_[64];
+  Bytes myReply_;           // our signed public key, made once per session
+  bool havePair_ = false;   // key pair made ahead (reset)
   struct Ecc;
   Ecc *ecc_;
 };
