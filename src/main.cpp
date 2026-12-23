@@ -322,7 +322,29 @@ static String clockText(const char *fmt);
 static char *evRam = nullptr;
 static size_t evRamLen = 0;
 static const size_t EVRAM_CAP = 48 * 1024;
+// The newest 4 KB of them also in RTC memory: there after a watchdog or crash
+// restart (not after a power cut), so the lines before it are not lost.
+struct EvKeep { uint32_t magic; uint16_t len; char buf[4000]; };
+RTC_NOINIT_ATTR static EvKeep g_evKeep;
+static const uint32_t EVKEEP_MAGIC = 0xE7E27501;
+static void evKeepAdd(const char *t, size_t k) {  // k bytes and a line end
+  if (g_evKeep.magic != EVKEEP_MAGIC || g_evKeep.len > sizeof g_evKeep.buf) {
+    g_evKeep.magic = EVKEEP_MAGIC;
+    g_evKeep.len = 0;
+  }
+  if (k + 1 > 400) return;
+  if (g_evKeep.len + k + 1 > sizeof g_evKeep.buf) {
+    size_t cut = sizeof g_evKeep.buf / 2;
+    while (cut < g_evKeep.len && g_evKeep.buf[cut - 1] != '\n') cut++;
+    memmove(g_evKeep.buf, g_evKeep.buf + cut, g_evKeep.len - cut);
+    g_evKeep.len -= cut;
+  }
+  memcpy(g_evKeep.buf + g_evKeep.len, t, k);
+  g_evKeep.buf[g_evKeep.len + k] = '\n';
+  g_evKeep.len += k + 1;
+}
 static void evRamAdd(const String &t) {  // under Lock
+  evKeepAdd(t.c_str(), t.length());
   if (!evRam && !(evRam = (char *)ps_malloc(EVRAM_CAP))) return;
   size_t k = t.length() + 1;
   if (k > 1024) return;
@@ -335,6 +357,22 @@ static void evRamAdd(const String &t) {  // under Lock
   memcpy(evRam + evRamLen, t.c_str(), k - 1);
   evRam[evRamLen + k - 1] = '\n';
   evRamLen += k;
+}
+// At start: the lines from before a restart go first (none after a power cut).
+static void evKeepRestore(bool powerOn) {
+  if (powerOn || g_evKeep.magic != EVKEEP_MAGIC || g_evKeep.len > sizeof g_evKeep.buf) {
+    g_evKeep.magic = EVKEEP_MAGIC;
+    g_evKeep.len = 0;
+    return;
+  }
+  if (!g_evKeep.len || !(evRam || (evRam = (char *)ps_malloc(EVRAM_CAP)))) return;
+  memcpy(evRam, g_evKeep.buf, g_evKeep.len);
+  evRamLen = g_evKeep.len;
+  static const char sep[] = "---- restart ----";
+  evKeepAdd(sep, sizeof sep - 1);
+  memcpy(evRam + evRamLen, sep, sizeof sep - 1);
+  evRam[evRamLen + sizeof sep - 1] = '\n';
+  evRamLen += sizeof sep;
 }
 static void evLog(const String &line) {
   String t = clockText("%Y-%m-%d %H:%M:%S") + " " + line;
@@ -3585,7 +3623,7 @@ static void standbyPress(int x, int y, bool repeat) {
 }
 
 // Firmware version: shown on the splash and in the serial log
-#define FW_VER "2026-12-23e"
+#define FW_VER "2026-12-23f"
 
 // ---- splash: shown for a moment at power-on and whenever the screen wakes ----
 static const uint32_t SPLASH_MS = 1800;
@@ -4145,6 +4183,12 @@ static bool logSendOnce(const String &why) {
   };
   buildLogZip(z);
   if (!z.ok) { free(buf); logSendMsg = "logs too large"; return false; }
+  // The upload can take longer than the 20 s watchdog when many units share
+  // the radio (masapp, 8 units: restarted in the middle of sending).
+  struct WdtPause {
+    WdtPause() { esp_task_wdt_delete(nullptr); }
+    ~WdtPause() { esp_task_wdt_add(nullptr); esp_task_wdt_reset(); }
+  } wdtPause;
   String head = "**" + logNick + "**  CoreS3 v" FW_VER " (" + String(bluetti_ota_channel()) + ")  -  " + why;
   String json = "{\"content\":\"";
   for (size_t i = 0; i < head.length(); i++) {
@@ -6956,6 +7000,7 @@ void setup() {
                     r == ESP_RST_BROWNOUT;
     static const char *why[] = {"unknown", "power on", "reset pin", "software", "crash", "int watchdog",
                                 "task watchdog", "watchdog", "deep sleep", "brownout", "sdio"};
+    evKeepRestore(r == ESP_RST_POWERON);
     evLog(String("boot: ") + ((int)r >= 0 && (int)r <= 10 ? why[(int)r] : "?") + " code=" + String((int)r));
     if (abnormal && g_bb.magic != BB_MAGIC) evLog("blackbox: empty - the power was cut (power button or supply), not a freeze");
     if (abnormal && g_bb.magic == BB_MAGIC) {
